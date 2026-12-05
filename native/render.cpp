@@ -1,0 +1,451 @@
+#include "platform.h"
+#include <d2d1_3.h>
+#include <d2d1helper.h>
+#include <dwrite.h>
+#include <d3d11.h>
+#include <dcomp.h>
+#include <wincodec.h>
+#include <shlwapi.h>
+#include <map>
+#include <fstream>
+#include <cmath>
+#include <filesystem>
+using namespace D2D1;
+static ComPtr<ID2D1Factory1> factory;
+static ComPtr<IWICImagingFactory> wic;
+static ComPtr<IDWriteFactory> dw;
+static ComPtr<ID2D1DeviceContext> dc;
+static ComPtr<IDXGISwapChain1> swapchain;
+static ComPtr<IDCompositionDevice> comp;
+static ComPtr<IDCompositionTarget> ct;
+static ComPtr<IDCompositionVisual> visual;
+static ComPtr<IDCompositionEffectGroup> opacity;
+static std::map<Str, ComPtr<ID2D1Bitmap>> images;
+static ComPtr<IDWriteTextFormat> normal, captionFont;
+static bool factories() {
+  if (!factory && FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())))
+    return false;
+  if (!wic && FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                      IID_PPV_ARGS(&wic))))
+    return false;
+  if (!dw && FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED, __uuidof(IDWriteFactory),
+                                        (IUnknown **)dw.GetAddressOf())))
+    return false;
+  auto font = [](float size, DWRITE_FONT_WEIGHT weight, ComPtr<IDWriteTextFormat> &fmt) {
+    if (fmt)
+      return true;
+    if (FAILED(dw->CreateTextFormat(L"Segoe UI Variable Text", nullptr, weight, DWRITE_FONT_STYLE_NORMAL,
+                                    DWRITE_FONT_STRETCH_NORMAL, size, L"zh-CN", &fmt)))
+      return false;
+    fmt->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+    fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    ComPtr<IDWriteInlineObject> ellipsis;
+    dw->CreateEllipsisTrimmingSign(fmt.Get(), &ellipsis);
+    DWRITE_TRIMMING trim{DWRITE_TRIMMING_GRANULARITY_CHARACTER};
+    fmt->SetTrimming(&trim, ellipsis.Get());
+    return true;
+  };
+  return font(14, DWRITE_FONT_WEIGHT_SEMI_BOLD, normal) &&
+         font(12, DWRITE_FONT_WEIGHT_NORMAL, captionFont);
+}
+void reset_renderer() {
+  if (ct && comp) {
+    ct->SetRoot(nullptr);
+    comp->Commit();
+    comp->WaitForCommitCompletion();
+  }
+  images.clear();
+  if (dc)
+    dc->SetTarget(nullptr);
+  if (dc) {
+    ComPtr<ID2D1Device> device;
+    dc->GetDevice(&device);
+    device->ClearResources(0);
+  }
+  if (swapchain) {
+    ComPtr<IDXGIDevice3> device;
+    if (SUCCEEDED(swapchain->GetDevice(IID_PPV_ARGS(&device))))
+      device->Trim();
+  }
+  visual.Reset();
+  opacity.Reset();
+  ct.Reset();
+  comp.Reset();
+  swapchain.Reset();
+  dc.Reset();
+  normal.Reset();
+  captionFont.Reset();
+  dw.Reset();
+  wic.Reset();
+  factory.Reset();
+}
+static bool device() {
+  if (dc && swapchain)
+    return true;
+  if (!factories())
+    return false;
+  ComPtr<ID3D11Device> d3;
+  HRESULT hr =
+      D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        nullptr, 0, D3D11_SDK_VERSION, &d3, nullptr, nullptr);
+  if (FAILED(hr))
+    hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                           nullptr, 0, D3D11_SDK_VERSION, &d3, nullptr, nullptr);
+  ComPtr<IDXGIDevice> dx;
+  ComPtr<ID2D1Device> d2;
+  ComPtr<IDXGIAdapter> a;
+  ComPtr<IDXGIFactory2> f;
+  if (FAILED(hr) || FAILED(d3.As(&dx)) || FAILED(factory->CreateDevice(dx.Get(), &d2)) ||
+      FAILED(d2->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc)) ||
+      FAILED(dx->GetAdapter(&a)) || FAILED(a->GetParent(IID_PPV_ARGS(&f))))
+    return false;
+  RECT r{};
+  GetClientRect(ui.hwnd, &r);
+  DXGI_SWAP_CHAIN_DESC1 desc{};
+  desc.Width = std::max(1L, r.right);
+  desc.Height = std::max(1L, r.bottom);
+  desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  desc.SampleDesc.Count = 1;
+  desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+  desc.BufferCount = 2;
+  desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+  desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
+  if (FAILED(f->CreateSwapChainForComposition(d3.Get(), &desc, nullptr, &swapchain)) ||
+      FAILED(DCompositionCreateDevice(dx.Get(), IID_PPV_ARGS(&comp))) ||
+      FAILED(comp->CreateTargetForHwnd(ui.hwnd, TRUE, &ct)) || FAILED(comp->CreateVisual(&visual)) ||
+      FAILED(visual->SetContent(swapchain.Get())) || FAILED(comp->CreateEffectGroup(&opacity)) ||
+      FAILED(visual->SetEffect(opacity.Get())) || FAILED(ct->SetRoot(visual.Get())) ||
+      FAILED(comp->Commit())) {
+    reset_renderer();
+    return false;
+  }
+  return true;
+}
+void resize_renderer() {
+  if (!swapchain)
+    return;
+  dc->SetTarget(nullptr);
+  RECT r{};
+  GetClientRect(ui.hwnd, &r);
+  if (r.right && r.bottom &&
+      FAILED(swapchain->ResizeBuffers(0, r.right, r.bottom, DXGI_FORMAT_UNKNOWN, 0)))
+    reset_renderer();
+}
+static D2D1_RECT_F rect(Box r) { return RectF(r.x, r.y, r.x + r.w, r.y + r.h); }
+static void fill(ID2D1RenderTarget *t, Box r, float radius, unsigned rgb, float alpha = 1) {
+  ComPtr<ID2D1SolidColorBrush> b;
+  if (SUCCEEDED(t->CreateSolidColorBrush(ColorF(rgb, alpha), &b)))
+    t->FillRoundedRectangle(RoundedRect(rect(r), radius, radius), b.Get());
+}
+static void label(Str s, Box r, unsigned rgb, bool centered = true, bool strong = false) {
+  auto fmt = strong ? normal : captionFont;
+  fmt->SetTextAlignment(centered ? DWRITE_TEXT_ALIGNMENT_CENTER : DWRITE_TEXT_ALIGNMENT_LEADING);
+  ComPtr<ID2D1SolidColorBrush> b;
+  if (SUCCEEDED(dc->CreateSolidColorBrush(ColorF(rgb), &b)))
+    dc->DrawTextW(s.c_str(), (UINT)s.size(), fmt.Get(), rect(r), b.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+static ComPtr<ID2D1Bitmap> bitmap(ID2D1RenderTarget *t, const Str &path, bool file = false) {
+  ComPtr<IWICBitmapSource> src;
+  if (file) {
+    ComPtr<IWICBitmapDecoder> dec;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (SUCCEEDED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                 WICDecodeMetadataCacheOnLoad, &dec)) &&
+        SUCCEEDED(dec->GetFrame(0, &frame)))
+      frame.As(&src);
+  } else {
+    auto h = shell_image(path, 256);
+    if (h) {
+      ComPtr<IWICBitmap> bits;
+      if (SUCCEEDED(wic->CreateBitmapFromHBITMAP(h, nullptr, WICBitmapUsePremultipliedAlpha, &bits)))
+        bits.As(&src);
+      DeleteObject(h);
+    }
+  }
+  ComPtr<IWICFormatConverter> cv;
+  ComPtr<ID2D1Bitmap> out;
+  if (src && SUCCEEDED(wic->CreateFormatConverter(&cv)) &&
+      SUCCEEDED(cv->Initialize(src.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+                               nullptr, 0, WICBitmapPaletteTypeCustom)))
+    t->CreateBitmapFromWicBitmap(cv.Get(), &out);
+  return out;
+}
+static void app_icon(Str target, Box b) {
+  if (target.empty())
+    return;
+  auto it = images.find(target);
+  if (it == images.end())
+    it = images.emplace(target, bitmap(dc.Get(), target)).first;
+  if (it->second)
+    dc->DrawBitmap(it->second.Get(), rect(b));
+}
+void layout() {
+  ui.height = 84.f + num(L"rows") * 78;
+  ui.tabs.clear();
+  ui.cells.clear();
+  int shown = std::min(3, num(L"tabs"));
+  ui.tabStart = std::clamp(ui.tabStart, 0, std::max(0, num(L"tabs") - shown));
+  int sel = num(L"tab");
+  if (sel < ui.tabStart)
+    ui.tabStart = sel;
+  if (sel >= ui.tabStart + shown)
+    ui.tabStart = sel - shown + 1;
+  ui.back = {18, 12, ui.width - 36, 32};
+  float tabX = 14;
+  for (int j = 0; j < shown; j++) {
+    int i = ui.tabStart + j;
+    float width = std::clamp(30.f + get(L"tab-name", i).size() * 13.f, 57.f, 92.f);
+    ui.tabs.push_back({i, {tabX, 13, width, 29}});
+    tabX += width + 5;
+  }
+  int cap = num(L"rows") * 3, n = num(L"count");
+  ui.page = std::clamp(ui.page, 0, std::max(0, (n - 1) / cap));
+  for (int j = 0; j < cap && ui.page * cap + j < n; j++)
+    ui.cells.push_back({ui.page * cap + j, {12 + (j % 3) * 98.f, 56 + (j / 3) * 78.f, 96, 75}});
+}
+void render() {
+  if (!device()) {
+    reset_renderer();
+    return;
+  }
+  ComPtr<IDXGISurface> s;
+  ComPtr<ID2D1Bitmap1> b;
+  auto prop = BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                                PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+  if (FAILED(swapchain->GetBuffer(0, IID_PPV_ARGS(&s))) ||
+      FAILED(dc->CreateBitmapFromDxgiSurface(s.Get(), &prop, &b)))
+    return;
+  dc->SetTarget(b.Get());
+  dc->SetDpi(ui.scale * 96, ui.scale * 96);
+  dc->BeginDraw();
+  dc->Clear(ColorF(0, 0.f));
+  auto fg = ui.dark ? 0xf2f4f8 : 0x1a2531, accent = ui.dark ? 0x9dcaff : 0x245e98;
+  fill(dc.Get(), {0, 0, ui.width, ui.height}, 11, ui.dark ? 0x18212e : 0xf4f8ff,
+       num(L"opacity") / 255.f);
+  float t = std::clamp((GetTickCount64() - ui.shownAt) / 140.f, 0.f, 1.f);
+  float remain = (1 - t) * (1 - t) * (1 - t);
+  float zoom = 1 + (ui.motionScale - 1) * remain;
+  dc->SetTransform(Matrix3x2F::Scale(zoom, zoom, Point2F(ui.width / 2, ui.height / 2)) *
+                   Matrix3x2F::Translation(ui.motionX * remain, ui.motionY * remain));
+  if (opacity)
+    opacity->SetOpacity(
+        ui.closingAt ? std::clamp(1.f - (GetTickCount64() - ui.closingAt) / 90.f, 0.f, 1.f) : 1.f);
+  Str parent = get(L"parent");
+  if (parent.empty()) {
+    for (auto tab : ui.tabs) {
+      bool sel = tab.index == num(L"tab");
+      if (sel)
+        fill(dc.Get(), tab.box, 16, accent, .17f);
+      label(get(L"tab-name", tab.index), tab.box, sel ? accent : fg, true, sel);
+    }
+  } else
+    label(L"‹   " + parent, ui.back, accent, false, true);
+  if (ui.cells.empty())
+    label(L"将应用或文件夹拖到这里", {18, 98, ui.width - 36, 80}, fg);
+  static std::map<int, D2D1_POINT_2F> offsets;
+  static ULONGLONG lastPaint = 0;
+  auto now = GetTickCount64();
+  float elapsed = std::min(0.06f, (now - lastPaint) / 1000.f);
+  lastPaint = now;
+  auto cells = ui.cells;
+  if (ui.dragging && ui.press >= 0) {
+    auto grabbed = std::find_if(cells.begin(), cells.end(), [](Cell c) { return c.index == ui.press; });
+    if (grabbed != cells.end())
+      std::rotate(grabbed, grabbed + 1, cells.end());
+  } else
+    offsets.clear();
+  for (auto c : cells) {
+    auto r = c.box;
+    bool group = get(L"kind", c.index) == L"subgroup";
+    if (ui.dragging && ui.press >= 0 && ui.press != c.index) {
+      int to = c.index;
+      if (!ui.merge && ui.over >= 0) {
+        if (ui.press < c.index && c.index <= ui.over)
+          --to;
+        else if (ui.over <= c.index && c.index < ui.press)
+          ++to;
+      }
+      auto slot = std::find_if(ui.cells.begin(), ui.cells.end(), [to](Cell x) { return x.index == to; });
+      float dx = 0, dy = 0;
+      if (slot != ui.cells.end()) {
+        dx = slot->box.x - r.x;
+        dy = slot->box.y - r.y;
+      }
+      auto &pos = offsets[c.index];
+      float response = 1 - std::exp(-23 * elapsed);
+      pos.x += (dx - pos.x) * response;
+      pos.y += (dy - pos.y) * response;
+      r.x += pos.x;
+      r.y += pos.y;
+    } else if (ui.dragging && ui.press == c.index) {
+      if (ui.outside)
+        continue;
+      POINT cursor{};
+      GetCursorPos(&cursor);
+      ScreenToClient(ui.hwnd, &cursor);
+      r.x = cursor.x / ui.scale - r.w / 2;
+      r.y = cursor.y / ui.scale - 25;
+      fill(dc.Get(), r, 12, ui.dark ? 0x333c48 : 0xe9eff9, .95f);
+    }
+    if (ui.merge && c.index == ui.over)
+      fill(dc.Get(), {r.x + 15, r.y + 2, r.w - 30, 54}, 13, accent, .35f);
+    if (c.index == ui.hover || c.index == ui.over)
+      fill(dc.Get(), r, 11, accent, c.index == ui.over ? .25f : .12f);
+    float x = r.x + (r.w - 34) / 2, y = r.y + (num(L"labels") ? 7 : 16);
+    if (group) {
+      fill(dc.Get(), {x - 2, y - 2, 38, 38}, 9, accent, .17f);
+      for (int k = 0; k < 4; k++)
+        app_icon(get(L"target", c.index, k), {x + 2 + (k % 2) * 16.f, y + 2 + (k / 2) * 16.f, 14, 14});
+    } else
+      app_icon(get(L"target", c.index), {x, y, 34, 34});
+    if (num(L"labels"))
+      label(get(L"name", c.index), {r.x + 3, y + 37, r.w - 6, 20}, fg);
+    if (c.index < (int)ui.windows.size() && !ui.windows[c.index].empty()) {
+      auto &v = ui.windows[c.index];
+      bool active = v.size() > 1 || v[0].hwnd == ui.previous;
+      float w = active ? 17.f : 5.f;
+      fill(dc.Get(), {r.x + (r.w - w) / 2, r.y + 68, w, 3}, 2, active ? accent : fg);
+    }
+  }
+  float footer = ui.height - 30;
+  fill(dc.Get(), {14, footer, ui.width - 28, .7f}, 0, fg, .11f);
+  label(get(L"group-name", num(L"group")), {19, footer + 3, 110, 24}, fg, false);
+  for (int i = 0; i < 3; i++)
+    fill(dc.Get(), {ui.width - 33 + i * 5.f, footer + 14, 2.8f, 2.8f}, 1.4f, fg);
+  int pages = (num(L"count") + num(L"rows") * 3 - 1) / (num(L"rows") * 3);
+  if (pages > 1)
+    label(std::to_wstring(ui.page + 1) + L" / " + std::to_wstring(pages),
+          {10, ui.height - 25, ui.width - 20, 19}, fg);
+  dc->SetTransform(Matrix3x2F::Identity());
+  auto hr = dc->EndDraw();
+  if (FAILED(hr) || FAILED(swapchain->Present(1, 0)))
+    reset_renderer();
+  else
+    comp->Commit();
+}
+extern "C" bool bs_svg(const wchar_t *, BYTE *);
+static bool svg_image(const Str &file, ID2D1RenderTarget *t, Box area) {
+  std::vector<BYTE> pixels(256 * 256 * 4);
+  if (!bs_svg(file.c_str(), pixels.data()))
+    return false;
+  ComPtr<ID2D1Bitmap> bmp;
+  auto prop = BitmapProperties(PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+  if (FAILED(t->CreateBitmap(SizeU(256, 256), pixels.data(), 1024, prop, &bmp)))
+    return false;
+  t->DrawBitmap(bmp.Get(), rect(area));
+  return true;
+}
+
+bool valid_icon_file(const Str &path) {
+  if (!factories())
+    return false;
+  if (_wcsicmp(PathFindExtensionW(path.c_str()), L".svg") == 0) {
+    std::vector<BYTE> pixels(256 * 256 * 4);
+    return bs_svg(path.c_str(), pixels.data());
+  }
+  ComPtr<IWICBitmapDecoder> decoder;
+  ComPtr<IWICBitmapFrameDecode> frame;
+  return SUCCEEDED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                  WICDecodeMetadataCacheOnLoad, &decoder)) &&
+         SUCCEEDED(decoder->GetFrame(0, &frame));
+}
+bool write_icon(const Str &path) {
+  if (!factories())
+    return false;
+  ComPtr<IWICBitmap> canvas;
+  ComPtr<ID2D1RenderTarget> rt;
+  if (FAILED(
+          wic->CreateBitmap(256, 256, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &canvas)) ||
+      FAILED(factory->CreateWicBitmapRenderTarget(canvas.Get(), RenderTargetProperties(), &rt)))
+    return false;
+  rt->BeginDraw();
+  rt->Clear(ColorF(0, 0.f));
+  auto mode = get(L"mode"), file = get(L"glyph"), tint = get(L"tint");
+  unsigned color = tint.size() == 7 ? wcstoul(tint.c_str() + 1, nullptr, 16) : 0x4579ba;
+  if (!file.empty() && !valid_icon_file(file)) {
+    mode = L"auto_2x2";
+    file.clear();
+  }
+  if (mode != L"custom_raw") {
+    D2D1_GRADIENT_STOP stops[] = {{0, ColorF(color, .76f)}, {1, ColorF(color, .99f)}};
+    ComPtr<ID2D1GradientStopCollection> sc;
+    ComPtr<ID2D1LinearGradientBrush> gradient;
+    fill(rt.Get(), {16, 16, 224, 224}, 50, 0xcadced, .96f);
+    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &sc)) &&
+        SUCCEEDED(rt->CreateLinearGradientBrush(
+            LinearGradientBrushProperties(Point2F(46, 24), Point2F(202, 232)), sc.Get(), &gradient)))
+      rt->FillRoundedRectangle(RoundedRect(RectF(24, 24, 232, 232), 44, 44), gradient.Get());
+  }
+  if (mode == L"auto_2x2") {
+    for (int j = 0; j < 4; j++) {
+      auto bmp = bitmap(rt.Get(), get(L"preview", j));
+      if (bmp)
+        rt->DrawBitmap(bmp.Get(), rect({38 + (j % 2) * 98.f, 38 + (j / 2) * 98.f, 82, 82}));
+    }
+  } else if (!file.empty()) {
+    Box area = mode == L"custom_raw" ? Box{0, 0, 256, 256} : Box{68, 68, 120, 120};
+    auto bmp = bitmap(rt.Get(), file, true);
+    if (bmp)
+      rt->DrawBitmap(bmp.Get(), rect(area));
+    else if (!svg_image(file, rt.Get(), area)) {
+      rt->EndDraw();
+      return false;
+    }
+  } else {
+    ComPtr<ID2D1SolidColorBrush> b;
+    rt->CreateSolidColorBrush(ColorF(0xffffff), &b);
+    rt->DrawLine(Point2F(77, 92), Point2F(113, 127), b.Get(), 13);
+    rt->DrawLine(Point2F(113, 127), Point2F(77, 163), b.Get(), 13);
+    fill(rt.Get(), {128, 151, 53, 12}, 5, 0xffffff);
+  }
+  if (FAILED(rt->EndDraw()))
+    return false;
+  rt.Reset();
+  std::vector<std::vector<BYTE>> frames;
+  int sizes[] = {256, 64, 48, 32, 24, 16};
+  for (int size : sizes) {
+    ComPtr<IWICBitmapScaler> scale;
+    ComPtr<IStream> stream;
+    ComPtr<IWICBitmapEncoder> enc;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    if (FAILED(wic->CreateBitmapScaler(&scale)) ||
+        FAILED(scale->Initialize(canvas.Get(), size, size, WICBitmapInterpolationModeFant)) ||
+        FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) ||
+        FAILED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) ||
+        FAILED(enc->Initialize(stream.Get(), WICBitmapEncoderNoCache)) ||
+        FAILED(enc->CreateNewFrame(&frame, nullptr)) || FAILED(frame->Initialize(nullptr)) ||
+        FAILED(frame->SetSize(size, size)) || FAILED(frame->WriteSource(scale.Get(), nullptr)) ||
+        FAILED(frame->Commit()) || FAILED(enc->Commit()))
+      return false;
+    STATSTG stat{};
+    stream->Stat(&stat, STATFLAG_NONAME);
+    stream->Seek({}, STREAM_SEEK_SET, nullptr);
+    frames.emplace_back(stat.cbSize.LowPart);
+    ULONG read{};
+    if (FAILED(stream->Read(frames.back().data(), stat.cbSize.LowPart, &read)) ||
+        read != stat.cbSize.LowPart)
+      return false;
+  }
+  Str tmp = path + L".tmp";
+  std::ofstream out(std::filesystem::path(tmp), std::ios::binary);
+  auto write = [&](unsigned v, int bytes) { out.write(reinterpret_cast<char *>(&v), bytes); };
+  write(0, 2);
+  write(1, 2);
+  write(6, 2);
+  unsigned offset = 102;
+  for (int i = 0; i < 6; i++) {
+    write(sizes[i], 1);
+    write(sizes[i], 1);
+    write(0, 2);
+    write(1, 2);
+    write(32, 2);
+    write((unsigned)frames[i].size(), 4);
+    write(offset, 4);
+    offset += (unsigned)frames[i].size();
+  }
+  for (auto &f : frames)
+    out.write((char *)f.data(), f.size());
+  out.close();
+  return out.good() &&
+         MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+}

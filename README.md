@@ -1,0 +1,74 @@
+# BarStack
+
+把应用、快捷方式和文件夹按场景固定到 Windows 11 原生任务栏。每组有独立的任务栏入口，所有入口共用一个后台进程。支持 x64 Windows 11，系统亚克力效果需要 Windows 11 22H2 或更新版本并开启透明效果。
+
+## 开始使用
+
+1. 将 `BarStack.exe` 放在准备长期保留的位置，普通权限双击运行。首次启动会建立“日常”和“研发”两个分组。
+2. 在托盘菜单选择“打开分组快捷方式目录”，进入对应目录，右键分组的 `.lnk`，选择“固定到任务栏”。每组只需操作一次。新建分组会自动打开资源管理器并选中快捷方式。
+3. 悬停或点击任务栏分组图标。面板底部的 **···** 可以添加应用、创建标签、选择分组外观。托盘菜单可以打开分组、重载配置、设置登录启动或退出。
+
+| 操作 | 效果 |
+| --- | --- |
+| 悬停约 200 毫秒 | 在所在屏幕的分组按钮上方打开面板 |
+| 单击应用 | 启动、还原或切换到已有窗口 |
+| Ctrl + 单击或中键 | 请求应用打开新实例。单实例应用会按自身规则处理 |
+| 右键应用 | 按窗口标题切换、以管理员身份启动、定位文件或移除入口 |
+| 滚轮 | 标签栏切换分类，网格区域翻页 |
+| 拖入应用、快捷方式、文件夹 | 在释放位置添加入口 |
+| 移动图标 | 换位。停在另一应用中心约 400 毫秒再松开可合并子分组 |
+| 拖到标签上停留约 300 毫秒 | 切换到该标签，松手后完成移动 |
+| 拖出面板并松开 | 移除分组中的入口，保留磁盘文件 |
+| Backspace / Esc | 返回上一级 / 收起面板 |
+
+## 配置
+
+配置位于 `%LOCALAPPDATA%\BarStack\config.json`。修改后使用托盘菜单“重新载入配置”。配置读写采用 UTF-8，保存时使用同目录临时文件替换原文件。测试可以设置 `BARSTACK_HOME` 来隔离配置、进程和分组快捷方式。
+
+每组包含一个或多个标签，标签内可放 `win32`、`uwp`、`folder` 和 `subgroup` 类型的项目。传统应用可设置 `target`、`args`、`working_dir`、`run_as_admin`，商店应用使用 `aumid`。
+
+| 字段 | 默认值及用途 |
+| --- | --- |
+| `settings.grid_rows` | 3，可改为 4，每行三列 |
+| `settings.show_item_labels` | true，显示应用名称 |
+| `settings.drag_out_require_shift` | false，改为 true 后按住 Shift 拖出才移除 |
+| `settings.fullscreen_guard_per_monitor` | true，按显示器屏蔽全屏悬停 |
+| `settings.hover_open_delay_ms` / `hover_close_delay_ms` | 200 / 250，悬停打开与移出收起的等待时间 |
+| `settings.hover_bridge_gap_px` | 8，按钮与面板之间可通行的视觉间隙 |
+| `settings.backdrop_tint_opacity` | 0.15，面板底色叠加强度，可取 0 到 1 |
+| `groups[].icon.mode` | `auto_2x2`、`container_glyph` 或 `custom_raw` |
+| `groups[].icon.tint` / `glyph_path` | 底板色如 `#4579BA`，以及符号或自定义图像路径。相对路径以配置目录为准 |
+
+## 构建与验证
+
+需要 Rust stable（x86_64-pc-windows-msvc）、Visual Studio C++ 构建工具与 Windows 11 SDK。生成的程序直接调用 Windows 图形和外壳组件，C/C++ 运行库静态链接。
+
+```powershell
+cargo build --release --locked
+cargo test --release --locked
+cargo clippy --release --locked -- -D warnings
+python tests/desktop.py target/release/BarStack.exe
+python tests/windows.py target/release/BarStack.exe
+```
+
+桌面测试在已登录的 Windows 会话中运行，会短暂移动指针并显示测试面板，结束时关闭测试进程。它检查生成的快捷方式身份、ICO 帧、进程通信、网格合并和收起操作。双屏不同缩放、实际固定后的悬停和全屏免打扰需要在对应桌面环境中验收。
+
+窗口测试会启动两个专用窗口，验证启动、最小化还原、前台切换、Ctrl 新实例和多窗口轮换。使用 Visual Studio 的 x64 开发者命令行还可以运行跨进程 OLE 拖放测试。
+
+```cmd
+cl /nologo /EHsc /utf-8 /Fo:target\drop_probe.obj /Fe:target\drop_probe.exe tests\drop_probe.cpp user32.lib ole32.lib shell32.lib uuid.lib
+python tests\desktop.py target\release\BarStack.exe target\drop_probe.exe
+```
+
+## 工程结构
+
+Rust 模型管理配置、持久化和分组操作。C++ 通过 Windows SDK 调用 Win32、COM、Direct2D、DirectComposition、DirectWrite 和 WIC，链接到同一个可执行文件。SVG 由 resvg 光栅化。
+
+| 路径 | 职责 |
+| --- | --- |
+| `src/model.rs` | 分组、标签、子组、拖拽编辑和配置校验 |
+| `src/main.rs` | 进程入口、模型与原生界面的数据交换 |
+| `native/ipc.cpp` | 当前用户和会话的单实例、命名管道 |
+| `native/host.cpp`、`native/dialog.cpp` | 窗口、托盘菜单、输入和显示器定位 |
+| `native/shell.cpp`、`native/drop.cpp` | 快捷方式、任务栏定位、窗口识别和 OLE 拖放 |
+| `native/render.cpp` | 面板绘制、图标缓存、多尺寸图标生成 |
