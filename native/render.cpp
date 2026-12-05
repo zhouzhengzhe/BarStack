@@ -473,7 +473,7 @@ bool write_icon(const Str &path) {
     ComPtr<IWICBitmapEncoder> enc;
     ComPtr<IWICBitmapFrameEncode> frame;
     if (FAILED(wic->CreateBitmapScaler(&scale)) ||
-        FAILED(scale->Initialize(canvas.Get(), size, size, WICBitmapInterpolationModeFant)) ||
+        FAILED(scale->Initialize(canvas.Get(), size, size, WICBitmapInterpolationModeHighQualityCubic)) ||
         FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) ||
         FAILED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) ||
         FAILED(enc->Initialize(stream.Get(), WICBitmapEncoderNoCache)) ||
