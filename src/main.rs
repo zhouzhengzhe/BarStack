@@ -196,6 +196,10 @@ unsafe extern "C" fn bs_edit(op: *const u16, a: i32, b: i32, value: *const u16) 
     }))
 }
 #[no_mangle]
+unsafe extern "C" fn bs_supported_item(path: *const u16) -> bool {
+    Item::from_path(&PathBuf::from(string(path))).is_ok()
+}
+#[no_mangle]
 unsafe extern "C" fn bs_svg(path: *const u16, pixels: *mut u8) -> bool {
     use resvg::{tiny_skia, usvg};
     let path = PathBuf::from(string(path));

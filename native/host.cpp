@@ -13,6 +13,7 @@ State ui;
 static std::atomic<int> openDelay{200};
 static bool menuOpen = false, hoverSuppressed = false;
 static bool releaseGraphicsPending = false;
+static Str pendingDropError;
 static POINT suppressAt{};
 static ULONGLONG anchorDismissed = 0;
 static int dismissedGroup = -1;
@@ -198,9 +199,15 @@ bool add_files(const std::vector<Str> &files, POINT p) {
   if (i < 0)
     i = num(L"count");
   const int start = i;
-  for (auto &f : files)
-    if (edit(L"add", i, 0, f))
+  for (auto &f : files) {
+    Str result = bs_edit(L"add", i, 0, f.c_str());
+    if (result.empty())
       ++i;
+    else if (pendingDropError.empty())
+      pendingDropError = std::move(result);
+  }
+  if (!pendingDropError.empty())
+    PostMessageW(ui.hwnd, WM_NULL, 0, 0);
   if (i == start)
     return false;
   changed();
@@ -819,6 +826,12 @@ int run_desktop(const Str &cmd, const Str &pipe) {
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
+    // OLE must return the effect and release mouse capture before an error dialog opens.
+    if (!pendingDropError.empty()) {
+      Str message;
+      message.swap(pendingDropError);
+      error(message);
+    }
     // A Shell extension may pump messages inside a paint. Unload only after that call returns.
     if (releaseGraphicsPending) {
       releaseGraphicsPending = false;

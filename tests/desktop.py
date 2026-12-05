@@ -150,20 +150,13 @@ def scenario(exe, home):
             invalid = home / "unsupported.txt"
             invalid.write_text("test")
             before = read()
-            reject = subprocess.Popen(
+            subprocess.run(
                 [sys.argv[2], str(invalid), str(x), str(y), str(h), "--expect-none"],
                 creationflags=subprocess.CREATE_NO_WINDOW,
+                check=True,
+                timeout=5,
             )
-            try:
-                dialog = wait(
-                    lambda: window(process.pid, "#32770"), "unsupported type message"
-                )
-                u.PostMessageW(dialog, 0x111, 1, 0)  # IDOK
-                assert reject.wait(timeout=5) == 0, "rejected drop must report no copy"
-            finally:
-                if reject.poll() is None:
-                    reject.terminate()
-                    reject.wait()
+            assert not window(process.pid, "#32770"), "unsupported file interrupted the drag"
             assert before == read() and invalid.exists()
             print(
                 "PASS  OLE folder drop, rejected file, hover transfer across tabs, drag-out removal"

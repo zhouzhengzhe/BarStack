@@ -1,4 +1,22 @@
 #include "platform.h"
+extern "C" bool bs_supported_item(const wchar_t *path);
+static std::vector<Str> supported_files(IDataObject *data) {
+  std::vector<Str> files;
+  FORMATETC format{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+  STGMEDIUM medium{};
+  if (FAILED(data->GetData(&format, &medium)))
+    return files;
+  auto drop = (HDROP)medium.hGlobal;
+  const UINT count = DragQueryFileW(drop, 0xffffffff, nullptr, 0);
+  for (UINT i = 0; i < count; ++i) {
+    UINT n = DragQueryFileW(drop, i, nullptr, 0);
+    std::vector<wchar_t> path(n + 1);
+    if (DragQueryFileW(drop, i, path.data(), n + 1) && bs_supported_item(path.data()))
+      files.emplace_back(path.data());
+  }
+  ReleaseStgMedium(&medium);
+  return files;
+}
 class DropTarget : public IDropTarget {
   LONG refs = 1;
   bool accepted = false;
@@ -21,13 +39,12 @@ public:
     return n;
   }
   HRESULT STDMETHODCALLTYPE DragEnter(IDataObject *d, DWORD keys, POINTL p, DWORD *effect) override {
-    FORMATETC f{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
-    accepted = SUCCEEDED(d->QueryGetData(&f));
+    accepted = !supported_files(d).empty();
     return DragOver(keys, p, effect);
   }
   HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL p, DWORD *e) override {
     *e = accepted ? (*e & DROPEFFECT_COPY) : 0;
-    if (accepted)
+    if (*e)
       drag_position({p.x, p.y}, true);
     return S_OK;
   }
@@ -38,23 +55,10 @@ public:
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE Drop(IDataObject *d, DWORD, POINTL p, DWORD *e) override {
-    FORMATETC f{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
-    STGMEDIUM m{};
     bool canCopy = (*e & DROPEFFECT_COPY) != 0;
     *e = DROPEFFECT_NONE;
-    if (accepted && canCopy && SUCCEEDED(d->GetData(&f, &m))) {
-      auto drop = (HDROP)m.hGlobal;
-      std::vector<Str> files;
-      for (UINT i = 0; i < DragQueryFileW(drop, 0xffffffff, nullptr, 0); ++i) {
-        UINT n = DragQueryFileW(drop, i, nullptr, 0);
-        std::vector<wchar_t> path(n + 1);
-        DragQueryFileW(drop, i, path.data(), n + 1);
-        files.emplace_back(path.data());
-      }
-      ReleaseStgMedium(&m);
-      if (add_files(files, {p.x, p.y}))
-        *e = DROPEFFECT_COPY;
-    }
+    if (accepted && canCopy && add_files(supported_files(d), {p.x, p.y}))
+      *e = DROPEFFECT_COPY;
     return DragLeave();
   }
 };
