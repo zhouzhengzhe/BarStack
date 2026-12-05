@@ -18,6 +18,8 @@ fn main() {
             "native/ipc.cpp",
             "native/dialog.cpp",
             "native/drop.cpp",
+            "native/monitor.cpp",
+            "native/taskbar.cpp",
         ])
         .compile("desktop");
     for lib in [

@@ -76,6 +76,18 @@ extern "C" int desktop_run(const wchar_t *arg) {
     return 1;
   }
 
+  TOKEN_ELEVATION elevation{};
+  DWORD bytes = 0;
+  if (!GetTokenInformation(GetCurrentProcessToken(), TokenElevation, &elevation, sizeof(elevation),
+                           &bytes) ||
+      elevation.TokenIsElevated) {
+    MessageBoxW(nullptr,
+                L"请以普通用户身份打开 "
+                L"BarStack，以便从资源管理器拖入文件。单个应用可在分组内右键以管理员身份运行。",
+                L"BarStack", MB_ICONINFORMATION);
+    CloseHandle(mutex);
+    return 1;
+  }
   int status = run_desktop(cmd, pipe);
   CloseHandle(mutex);
   return status;

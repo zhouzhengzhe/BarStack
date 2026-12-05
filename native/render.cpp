@@ -124,9 +124,13 @@ static bool device() {
 void resize_renderer() {
   if (!swapchain)
     return;
-  dc->SetTarget(nullptr);
   RECT r{};
   GetClientRect(ui.hwnd, &r);
+  DXGI_SWAP_CHAIN_DESC1 desc{};
+  if (SUCCEEDED(swapchain->GetDesc1(&desc)) && desc.Width == (UINT)r.right &&
+      desc.Height == (UINT)r.bottom)
+    return;
+  dc->SetTarget(nullptr);
   if (r.right && r.bottom &&
       FAILED(swapchain->ResizeBuffers(0, r.right, r.bottom, DXGI_FORMAT_UNKNOWN, 0)))
     reset_renderer();
@@ -148,11 +152,22 @@ static ComPtr<ID2D1Bitmap> bitmap(ID2D1RenderTarget *t, const Str &path, bool fi
   ComPtr<IWICBitmapSource> src;
   if (file) {
     ComPtr<IWICBitmapDecoder> dec;
-    ComPtr<IWICBitmapFrameDecode> frame;
+    UINT count = 0, best = 0;
     if (SUCCEEDED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
                                                  WICDecodeMetadataCacheOnLoad, &dec)) &&
-        SUCCEEDED(dec->GetFrame(0, &frame)))
-      frame.As(&src);
+        SUCCEEDED(dec->GetFrameCount(&count))) {
+      for (UINT i = 0; i < count; i++) {
+        ComPtr<IWICBitmapFrameDecode> frame;
+        UINT width = 0, height = 0;
+        if (SUCCEEDED(dec->GetFrame(i, &frame)) && SUCCEEDED(frame->GetSize(&width, &height)) &&
+            std::min(width, height) > best) {
+          best = std::min(width, height);
+          frame.As(&src);
+          if (best >= 256)
+            break;
+        }
+      }
+    }
   } else {
     auto h = shell_image(path, 256);
     if (h) {
@@ -242,22 +257,27 @@ void render() {
     label(L"‹   " + parent, ui.back, accent, false, true);
   if (ui.cells.empty())
     label(L"将应用或文件夹拖到这里", {18, 98, ui.width - 36, 80}, fg);
-  static std::map<int, D2D1_POINT_2F> offsets;
+  struct Offset {
+    D2D1_POINT_2F pos{}, velocity{};
+  };
+  static std::map<int, Offset> offsets;
   static ULONGLONG lastPaint = 0;
   auto now = GetTickCount64();
   float elapsed = std::min(0.06f, (now - lastPaint) / 1000.f);
   lastPaint = now;
   auto cells = ui.cells;
-  if (ui.dragging && ui.press >= 0) {
-    auto grabbed = std::find_if(cells.begin(), cells.end(), [](Cell c) { return c.index == ui.press; });
-    if (grabbed != cells.end())
-      std::rotate(grabbed, grabbed + 1, cells.end());
-  } else
+  bool inSource = ui.dragging && num(L"tab") == ui.dragOriginTab;
+  if (ui.dragging && !ui.outside)
+    cells.push_back({-1, {0, 0, 96, 75}});
+  if (!inSource)
     offsets.clear();
   for (auto c : cells) {
     auto r = c.box;
-    bool group = get(L"kind", c.index) == L"subgroup";
-    if (ui.dragging && ui.press >= 0 && ui.press != c.index) {
+    bool floating = c.index < 0;
+    if (inSource && c.index == ui.press)
+      continue;
+    bool group = floating ? !ui.dragChildren.empty() : get(L"kind", c.index) == L"subgroup";
+    if (inSource && !floating) {
       int to = c.index;
       if (!ui.merge && ui.over >= 0) {
         if (ui.press < c.index && c.index <= ui.over)
@@ -271,17 +291,19 @@ void render() {
         dx = slot->box.x - r.x;
         dy = slot->box.y - r.y;
       }
-      auto &pos = offsets[c.index];
-      float response = 1 - std::exp(-23 * elapsed);
-      pos.x += (dx - pos.x) * response;
-      pos.y += (dy - pos.y) * response;
-      r.x += pos.x;
-      r.y += pos.y;
-    } else if (ui.dragging && ui.press == c.index) {
-      if (ui.outside)
-        continue;
-      POINT cursor{};
-      GetCursorPos(&cursor);
+      auto &spring = offsets[c.index];
+      // Integrate a damped spring in short steps even if the display misses a frame.
+      for (float remaining = elapsed; remaining > 0; remaining -= .008f) {
+        float dt = std::min(remaining, .008f);
+        spring.velocity.x += ((dx - spring.pos.x) * 520 - 37 * spring.velocity.x) * dt;
+        spring.velocity.y += ((dy - spring.pos.y) * 520 - 37 * spring.velocity.y) * dt;
+        spring.pos.x += spring.velocity.x * dt;
+        spring.pos.y += spring.velocity.y * dt;
+      }
+      r.x += spring.pos.x;
+      r.y += spring.pos.y;
+    } else if (floating) {
+      POINT cursor = ui.last;
       ScreenToClient(ui.hwnd, &cursor);
       r.x = cursor.x / ui.scale - r.w / 2;
       r.y = cursor.y / ui.scale - 25;
@@ -289,18 +311,19 @@ void render() {
     }
     if (ui.merge && c.index == ui.over)
       fill(dc.Get(), {r.x + 15, r.y + 2, r.w - 30, 54}, 13, accent, .35f);
-    if (c.index == ui.hover || c.index == ui.over)
+    if (!floating && (c.index == ui.hover || c.index == ui.over))
       fill(dc.Get(), r, 11, accent, c.index == ui.over ? .25f : .12f);
     float x = r.x + (r.w - 34) / 2, y = r.y + (num(L"labels") ? 7 : 16);
     if (group) {
       fill(dc.Get(), {x - 2, y - 2, 38, 38}, 9, accent, .17f);
       for (int k = 0; k < 4; k++)
-        app_icon(get(L"target", c.index, k), {x + 2 + (k % 2) * 16.f, y + 2 + (k / 2) * 16.f, 14, 14});
+        app_icon(floating ? ui.dragChildren[k] : get(L"target", c.index, k),
+                 {x + 2 + (k % 2) * 16.f, y + 2 + (k / 2) * 16.f, 14, 14});
     } else
-      app_icon(get(L"target", c.index), {x, y, 34, 34});
+      app_icon(floating ? ui.dragTarget : get(L"target", c.index), {x, y, 34, 34});
     if (num(L"labels"))
-      label(get(L"name", c.index), {r.x + 3, y + 37, r.w - 6, 20}, fg);
-    if (c.index < (int)ui.windows.size() && !ui.windows[c.index].empty()) {
+      label(floating ? ui.dragName : get(L"name", c.index), {r.x + 3, y + 37, r.w - 6, 20}, fg);
+    if (!floating && c.index < (int)ui.windows.size() && !ui.windows[c.index].empty()) {
       auto &v = ui.windows[c.index];
       bool active = v.size() > 1 || v[0].hwnd == ui.previous;
       float w = active ? 17.f : 5.f;
@@ -379,15 +402,26 @@ bool write_icon(const Str &path) {
   if (mode == L"auto_2x2") {
     for (int j = 0; j < 4; j++) {
       auto bmp = bitmap(rt.Get(), get(L"preview", j));
+      Box tile{38 + (j % 2) * 98.f, 38 + (j / 2) * 98.f, 82, 82};
       if (bmp)
-        rt->DrawBitmap(bmp.Get(), rect({38 + (j % 2) * 98.f, 38 + (j / 2) * 98.f, 82, 82}));
+        rt->DrawBitmap(bmp.Get(), rect(tile));
+      else
+        for (int k = 0; k < 4; k++) {
+          auto child = bitmap(rt.Get(), get(L"preview", j, k));
+          if (child)
+            rt->DrawBitmap(child.Get(),
+                           rect({tile.x + (k % 2) * 42.f, tile.y + (k / 2) * 42.f, 40, 40}));
+        }
     }
   } else if (!file.empty()) {
     Box area = mode == L"custom_raw" ? Box{0, 0, 256, 256} : Box{68, 68, 120, 120};
     auto bmp = bitmap(rt.Get(), file, true);
-    if (bmp)
-      rt->DrawBitmap(bmp.Get(), rect(area));
-    else if (!svg_image(file, rt.Get(), area)) {
+    if (bmp) {
+      auto size = bmp->GetSize();
+      float scale = std::min(area.w / size.width, area.h / size.height);
+      float w = size.width * scale, h = size.height * scale;
+      rt->DrawBitmap(bmp.Get(), rect({area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h}));
+    } else if (!svg_image(file, rt.Get(), area)) {
       rt->EndDraw();
       return false;
     }

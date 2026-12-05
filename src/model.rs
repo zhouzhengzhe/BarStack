@@ -85,6 +85,11 @@ impl Item {
             ..Self::default()
         })
     }
+    pub fn preview_targets(&self) -> Vec<String> {
+        std::iter::once(self.launch_target())
+            .chain(self.items.iter().take(4).map(Item::launch_target))
+            .collect()
+    }
     pub fn launch_target(&self) -> String {
         if self.kind == "uwp" {
             format!("shell:AppsFolder\\{}", self.aumid)

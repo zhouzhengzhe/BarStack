@@ -40,6 +40,9 @@ struct State {
   POINT down{}, last{}, slideStart{}, slideEnd{};
   ULONGLONG overSince = 0, tabSince = 0, leaveSince = 0, shownAt = 0;
   std::vector<Cell> cells, tabs;
+  int dragOriginTab = -1;
+  Str dragName, dragTarget;
+  std::vector<Str> dragChildren;
   std::vector<std::vector<WindowInfo>> windows;
   HWND previous{};
   Box back{};
@@ -51,6 +54,8 @@ Str executable();
 bool make_link(int group, bool force = false);
 void reveal(const Str &path);
 Str shortcut(int group);
+Str shortcut_directory();
+Str group_icon(int group);
 Str pick_file(bool icon);
 Str ask_name(HWND owner, const wchar_t *title);
 Str pick_tint(HWND owner, const Str &current);
@@ -80,3 +85,6 @@ void hide();
 
 int run_desktop(const Str &cmd, const Str &pipe);
 void listen_pipe(Str pipe, HWND window);
+bool group_button_bounds(POINT p, const Str &group, RECT &bounds);
+Str group_appid(const Str &id);
+constexpr UINT WM_PREPARE = WM_APP + 5;

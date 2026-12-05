@@ -113,6 +113,13 @@ unsafe extern "C" fn bs_get(key: *const u16, index: i32, child: i32) -> *const u
             "preview" => g.tabs[0]
                 .items
                 .get(i)
+                .and_then(|item| {
+                    if child < 0 {
+                        Some(item)
+                    } else {
+                        item.items.get(child as usize)
+                    }
+                })
                 .map(Item::launch_target)
                 .unwrap_or_default(),
             "rows" => c.settings.grid_rows.clamp(3, 4).to_string(),
@@ -165,12 +172,12 @@ unsafe extern "C" fn bs_edit(op: *const u16, a: i32, b: i32, value: *const u16) 
                 .items
                 .iter()
                 .take(4)
-                .map(Item::launch_target)
+                .map(Item::preview_targets)
                 .ne(s.config.groups[cur.group].tabs[0]
                     .items
                     .iter()
                     .take(4)
-                    .map(Item::launch_target))
+                    .map(Item::preview_targets))
         {
             g.icon.cache_version = g.icon.cache_version.wrapping_add(1)
         }

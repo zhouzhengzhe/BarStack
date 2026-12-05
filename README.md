@@ -5,7 +5,7 @@
 ## 开始使用
 
 1. 将 `BarStack.exe` 放在准备长期保留的位置，普通权限双击运行。首次启动会建立“日常”和“研发”两个分组。
-2. 在托盘菜单选择“打开分组快捷方式目录”，进入对应目录，右键分组的 `.lnk`，选择“固定到任务栏”。每组只需操作一次。新建分组会自动打开资源管理器并选中快捷方式。
+2. 按 Win，搜索“日常”或“研发”，右键对应的分组应用，选择“固定到任务栏”。每组只需操作一次。分组快捷方式注册在当前用户的“开始菜单 → 程序 → BarStack”。托盘菜单可以打开该目录，新建分组时会自动选中新快捷方式。
 3. 悬停或点击任务栏分组图标。面板底部的 **···** 可以添加应用、创建标签、选择分组外观。托盘菜单可以打开分组、重载配置、设置登录启动或退出。
 
 | 操作 | 效果 |
@@ -15,6 +15,7 @@
 | Ctrl + 单击或中键 | 请求应用打开新实例。单实例应用会按自身规则处理 |
 | 右键应用 | 按窗口标题切换、以管理员身份启动、定位文件或移除入口 |
 | 滚轮 | 标签栏切换分类，网格区域翻页 |
+| 从资源管理器拖到任务栏分组并停留约 250 毫秒 | 打开面板，继续拖到所需位置并松开 |
 | 拖入应用、快捷方式、文件夹 | 在释放位置添加入口 |
 | 移动图标 | 换位。停在另一应用中心约 400 毫秒再松开可合并子分组 |
 | 拖到标签上停留约 300 毫秒 | 切换到该标签，松手后完成移动 |
@@ -49,15 +50,20 @@ cargo test --release --locked
 cargo clippy --release --locked -- -D warnings
 python tests/desktop.py target/release/BarStack.exe
 python tests/windows.py target/release/BarStack.exe
+python tests/icons.py target/release/BarStack.exe
+python tests/paging.py target/release/BarStack.exe
 ```
 
-桌面测试在已登录的 Windows 会话中运行，会短暂移动指针并显示测试面板，结束时关闭测试进程。它检查生成的快捷方式身份、ICO 帧、进程通信、网格合并和收起操作。双屏不同缩放、实际固定后的悬停和全屏免打扰需要在对应桌面环境中验收。
+桌面测试在已登录的 Windows 会话中运行。请依次运行并暂时让出鼠标和焦点。它们验证快捷方式身份、ICO 帧和像素、进程通信、网格合并、分页及 Shift 拖出保护。双屏不同缩放和游戏独占全屏仍需对应硬件实测。
 
 窗口测试会启动两个专用窗口，验证启动、最小化还原、前台切换、Ctrl 新实例和多窗口轮换。使用 Visual Studio 的 x64 开发者命令行还可以运行跨进程 OLE 拖放测试。
 
 ```cmd
 cl /nologo /EHsc /utf-8 /Fo:target\drop_probe.obj /Fe:target\drop_probe.exe tests\drop_probe.cpp user32.lib ole32.lib shell32.lib uuid.lib
 python tests\desktop.py target\release\BarStack.exe target\drop_probe.exe
+cl /nologo /c /std:c++17 /EHsc /utf-8 /Fo:target\monitor_impl.obj native\monitor.cpp
+cl /nologo /std:c++17 /EHsc /utf-8 /Fo:target\monitor_test.obj /Fe:target\monitor_test.exe tests\monitor.cpp target\monitor_impl.obj user32.lib shell32.lib dwmapi.lib
+target\monitor_test.exe
 ```
 
 ## 工程结构
@@ -70,5 +76,6 @@ Rust 模型管理配置、持久化和分组操作。C++ 通过 Windows SDK 调�
 | `src/main.rs` | 进程入口、模型与原生界面的数据交换 |
 | `native/ipc.cpp` | 当前用户和会话的单实例、命名管道 |
 | `native/host.cpp`、`native/dialog.cpp` | 窗口、托盘菜单、输入和显示器定位 |
-| `native/shell.cpp`、`native/drop.cpp` | 快捷方式、任务栏定位、窗口识别和 OLE 拖放 |
+| `native/taskbar.cpp`、`native/monitor.cpp` | 任务栏按钮定位、悬停探测、按显示器检测全屏 |
+| `native/shell.cpp`、`native/drop.cpp` | 快捷方式、窗口识别与切换、OLE 拖放 |
 | `native/render.cpp` | 面板绘制、图标缓存、多尺寸图标生成 |

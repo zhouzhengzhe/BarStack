@@ -1,5 +1,4 @@
 #include "platform.h"
-#include <UIAutomation.h>
 #include <cmath>
 #include <commctrl.h>
 #include <imm.h>
@@ -14,6 +13,8 @@ State ui;
 static std::atomic<int> openDelay{200};
 static bool menuOpen = false, hoverSuppressed = false;
 static POINT suppressAt{};
+static ULONGLONG anchorDismissed = 0;
+static int dismissedGroup = -1;
 static NOTIFYICONDATAW tray{};
 static UINT taskbarCreated;
 static HWINEVENTHOOK focusHook, objectHook;
@@ -90,7 +91,7 @@ void hide() {
   hoverSuppressed = true;
   GetCursorPos(&suppressAt);
 }
-static RECT click_anchor(POINT p) {
+static RECT click_anchor(POINT p, const Str &group = {}) {
   RECT r{p.x - 20, p.y - 18, p.x + 20, p.y + 18};
   wchar_t cls[64]{};
   GetClassNameW(GetAncestor(WindowFromPoint(p), GA_ROOT), cls, 64);
@@ -101,16 +102,8 @@ static RECT click_anchor(POINT p) {
     r.bottom = m.rcMonitor.bottom;
     return r;
   }
-  ComPtr<IUIAutomation> u;
-  ComPtr<IUIAutomationElement> e;
-  if (SUCCEEDED(
-          CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&u))) &&
-      SUCCEEDED(u->ElementFromPoint(p, &e))) {
-    RECT box{};
-    if (SUCCEEDED(e->get_CurrentBoundingRectangle(&box)) && box.right - box.left < 160 &&
-        box.right > box.left)
-      r = box;
-  }
+  if (!group.empty())
+    group_button_bounds(p, group, r);
   return r;
 }
 static int pendingGroup = -1;
@@ -118,6 +111,11 @@ static void flush_icons();
 static void show(int g, RECT anchor, bool clicked) {
   if (g < 0)
     return;
+  if (clicked && dismissedGroup == g && GetTickCount64() - anchorDismissed < 600) {
+    dismissedGroup = -1;
+    return;
+  }
+  dismissedGroup = -1;
   KillTimer(ui.hwnd, RELEASE_GRAPHICS);
   RECT before{};
   bool switching = IsWindowVisible(ui.hwnd);
@@ -203,7 +201,7 @@ void add_files(const std::vector<Str> &files, POINT p) {
       ++i;
   changed();
 }
-static int originTab = -1, destTab = -1;
+static int destTab = -1;
 static bool tabTransferred = false;
 void drag_position(POINT screen, bool external) {
   POINT p = screen;
@@ -350,7 +348,7 @@ static void menu(POINT p, bool manager, int item = -1) {
       break;
     }
     case 2:
-      ShellExecuteW(nullptr, L"open", (get(L"dir") + L"\\Groups").c_str(), nullptr, nullptr, SW_SHOW);
+      ShellExecuteW(nullptr, L"open", shortcut_directory().c_str(), nullptr, nullptr, SW_SHOW);
       break;
     case 3: {
       Str e = bs_load();
@@ -457,7 +455,7 @@ static void cli(const Str &cmd) {
   if (cmd == L":manage")
     menu(p, true);
   else if (!cmd.empty())
-    show(group_index(cmd), click_anchor(p), true);
+    show(group_index(cmd), click_anchor(p, cmd), true);
 }
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
   if (taskbarCreated && m == taskbarCreated) {
@@ -478,6 +476,29 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       menu(p, true);
     }
     return 0;
+  case WM_PREPARE: {
+    std::unique_ptr<Hit> hit((Hit *)l);
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    if (menuOpen || IsWindowVisible(h) || pendingGroup >= 0 || !PtInRect(&hit->rect, cursor))
+      return 0;
+    int g = group_index(hit->id);
+    if (g < 0)
+      return 0;
+    edit(L"group", g);
+    ui.page = ui.tabStart = 0;
+    ui.windows.clear();
+    layout();
+    UINT dpi = 96, yDpi = 96;
+    GetDpiForMonitor(MonitorFromRect(&hit->rect, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &dpi,
+                     &yDpi);
+    ui.scale = dpi / 96.f;
+    SetWindowPos(h, nullptr, hit->rect.left, hit->rect.top, lround(ui.width * ui.scale),
+                 lround(ui.height * ui.scale), SWP_NOACTIVATE | SWP_NOZORDER);
+    render();
+    SetTimer(h, RELEASE_GRAPHICS, 2000, nullptr);
+    return 0;
+  }
   case WM_HIT: {
     std::unique_ptr<Hit> hit((Hit *)l);
     GetCursorPos(&p);
@@ -539,15 +560,6 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (w == TICK && !menuOpen) {
       GetCursorPos(&p);
       auto now = GetTickCount64();
-      if (ui.slideStart.x != ui.slideEnd.x || ui.slideStart.y != ui.slideEnd.y) {
-        float remain = 1 - std::min(1.f, (now - ui.shownAt) / 140.f);
-        remain = remain * remain * remain;
-        int x = ui.slideEnd.x + lround((ui.slideStart.x - ui.slideEnd.x) * remain);
-        int y = ui.slideEnd.y + lround((ui.slideStart.y - ui.slideEnd.y) * remain);
-        SetWindowPos(h, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        if (remain == 0)
-          ui.slideStart = ui.slideEnd;
-      }
       if (ui.dragging)
         drag_position(ui.last, false);
       else if (hot(p)) {
@@ -574,26 +586,54 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     return 0;
   case WM_ACTIVATE:
-    if (LOWORD(w) == WA_INACTIVE && !menuOpen && !ui.dragging && IsWindowVisible(h))
+    if (LOWORD(w) == WA_INACTIVE && !menuOpen && !ui.dragging && IsWindowVisible(h)) {
+      POINT mouse{};
+      GetCursorPos(&mouse);
+      if (PtInRect(&ui.anchor, mouse)) {
+        anchorDismissed = GetTickCount64();
+        dismissedGroup = num(L"group");
+      }
       hide();
+    }
     return 0;
   case WM_ERASEBKGND:
     return 1;
   case WM_PAINT: {
     PAINTSTRUCT ps;
     BeginPaint(h, &ps);
+    const auto now = GetTickCount64();
+    if (ui.slideStart.x != ui.slideEnd.x || ui.slideStart.y != ui.slideEnd.y) {
+      float remain = 1 - std::min(1.f, (now - ui.shownAt) / 140.f);
+      remain = remain * remain * remain;
+      int x = ui.slideEnd.x + lround((ui.slideStart.x - ui.slideEnd.x) * remain);
+      int y = ui.slideEnd.y + lround((ui.slideStart.y - ui.slideEnd.y) * remain);
+      SetWindowPos(h, nullptr, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+      if (remain == 0)
+        ui.slideStart = ui.slideEnd;
+    }
+
     if (IsWindowVisible(h))
       render();
     EndPaint(h, &ps);
+    if (IsWindowVisible(h) && ((ui.closingAt && now - ui.closingAt < 90) || now - ui.shownAt < 140))
+      InvalidateRect(h, nullptr, FALSE);
     return 0;
   }
   case WM_MOUSEMOVE: {
+    if (ui.dragging && !(w & MK_LBUTTON))
+      return 0;
     int i = hit(ui.cells, p);
     if (ui.press >= 0 && (w & MK_LBUTTON) && !ui.dragging &&
         (abs(p.x - ui.down.x) > GetSystemMetrics(SM_CXDRAG) ||
          abs(p.y - ui.down.y) > GetSystemMetrics(SM_CYDRAG))) {
       ui.dragging = true;
-      originTab = num(L"tab");
+      ui.dragOriginTab = num(L"tab");
+      ui.dragName = get(L"name", ui.press);
+      ui.dragTarget = get(L"target", ui.press);
+      ui.dragChildren.clear();
+      if (get(L"kind", ui.press) == L"subgroup")
+        for (int k = 0; k < 4; k++)
+          ui.dragChildren.push_back(get(L"target", ui.press, k));
       destTab = -1;
       tabTransferred = false;
     }
@@ -626,8 +666,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       drag_position(release, false);
       if (tabTransferred) {
         int dest = i;
-        edit(L"tab", originTab);
-        if (!ui.outside && destTab != originTab)
+        edit(L"tab", ui.dragOriginTab);
+        if (!ui.outside && destTab != ui.dragOriginTab)
           edit(L"transfer", ui.press, destTab, dest < 0 ? L"" : std::to_wstring(dest));
         else if (!ui.outside && dest >= 0)
           edit(L"move", ui.press, dest);
@@ -728,6 +768,7 @@ int run_desktop(const Str &cmd, const Str &pipe) {
     return 1;
   // The grid contains no edit control. Keep input methods available in text dialogs.
   ImmAssociateContextEx(ui.hwnd, nullptr, 0);
+  ShowWindow(ui.hwnd, SW_HIDE);
   openDelay = num(L"open");
   apply_theme();
   for (int i = 0; i < num(L"groups"); i++) {
@@ -745,7 +786,7 @@ int run_desktop(const Str &cmd, const Str &pipe) {
   tray.uID = 1;
   tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
   tray.uCallbackMessage = TRAY;
-  auto icon = std::filesystem::path(shortcut(0)).parent_path() / (L"icon-" + get(L"version") + L".ico");
+  auto icon = group_icon(0);
   tray.hIcon = (HICON)LoadImageW(nullptr, icon.c_str(), IMAGE_ICON, 32, 32, LR_LOADFROMFILE);
   wcscpy_s(tray.szTip, L"BarStack · 任务栏分组");
   Shell_NotifyIconW(NIM_ADD, &tray);

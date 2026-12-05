@@ -1,13 +1,10 @@
 #include "platform.h"
-#include <UIAutomation.h>
 #include <commdlg.h>
 #include <appmodel.h>
 #include <propkey.h>
 #include <propvarutil.h>
 #include <shlwapi.h>
 #include <filesystem>
-#include <mutex>
-#include <thread>
 #include <map>
 namespace fs = std::filesystem;
 
@@ -16,7 +13,7 @@ Str executable() {
   GetModuleFileNameW(nullptr, p, 32768);
   return p;
 }
-static Str group_appid(const Str &id) {
+Str group_appid(const Str &id) {
   static const Str prefix = [] {
     if (!GetEnvironmentVariableW(L"BARSTACK_HOME", nullptr, 0))
       return Str(L"BarStack.Group.");
@@ -29,9 +26,22 @@ static Str group_appid(const Str &id) {
   }();
   return prefix + id;
 }
-static Str directory() { return get(L"dir") + L"\\Groups"; }
-Str shortcut(int group) {
-  return directory() + L"\\" + get(L"group-id", group) + L"\\" + get(L"group-name", group) + L".lnk";
+Str shortcut_directory() {
+  if (GetEnvironmentVariableW(L"BARSTACK_HOME", nullptr, 0))
+    return get(L"dir") + L"\\Programs\\BarStack";
+  PWSTR programs = nullptr;
+  if (FAILED(SHGetKnownFolderPath(FOLDERID_Programs, KF_FLAG_CREATE, nullptr, &programs)))
+    return {};
+  Str result = Str(programs) + L"\\BarStack";
+  CoTaskMemFree(programs);
+  return result;
+}
+Str shortcut(int group) { return shortcut_directory() + L"\\" + get(L"group-name", group) + L".lnk"; }
+static fs::path icon_directory(int group) {
+  return fs::path(get(L"dir")) / L"Groups" / get(L"group-id", group);
+}
+Str group_icon(int group) {
+  return (icon_directory(group) / (L"icon-" + get(L"version") + L".ico")).wstring();
 }
 static bool pinned_match(const fs::path &p, const Str &id) {
   ComPtr<IShellLinkW> l;
@@ -47,21 +57,30 @@ static bool pinned_match(const fs::path &p, const Str &id) {
 }
 bool make_link(int group, bool force) {
   Str file = shortcut(group), app = executable(), id = group_appid(get(L"group-id", group));
-  fs::path dir = fs::path(file).parent_path();
+  fs::path dir = icon_directory(group);
   std::error_code ec;
+  auto links = shortcut_directory();
+  if (links.empty())
+    return false;
+  fs::create_directories(links, ec);
+  if (ec)
+    return false;
   fs::create_directories(dir, ec);
   if (ec)
     return false;
-  Str icon = (dir / (L"icon-" + get(L"version") + L".ico")).wstring();
+  Str icon = group_icon(group);
   if (!force && fs::exists(icon, ec) && fs::exists(file, ec)) {
     ComPtr<IShellLinkW> existing;
     ComPtr<IPersistFile> saved;
-    wchar_t target[32768]{};
+    wchar_t target[32768]{}, linkedIcon[32768]{};
+    int frame = 0;
     if (SUCCEEDED(
             CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&existing))) &&
         SUCCEEDED(existing.As(&saved)) && SUCCEEDED(saved->Load(file.c_str(), STGM_READ)) &&
         SUCCEEDED(existing->GetPath(target, 32768, nullptr, SLGP_RAWPATH)) &&
-        _wcsicmp(target, app.c_str()) == 0)
+        _wcsicmp(target, app.c_str()) == 0 &&
+        SUCCEEDED(existing->GetIconLocation(linkedIcon, 32768, &frame)) &&
+        _wcsicmp(linkedIcon, icon.c_str()) == 0)
       return true;
   }
   if (!write_icon(icon))
@@ -81,9 +100,8 @@ bool make_link(int group, bool force) {
   if (SUCCEEDED(hr))
     hr = s->SetValue(PKEY_AppUserModel_ID, v);
   PropVariantClear(&v);
-  if (FAILED(hr) || FAILED(s->Commit()) || FAILED(f->Save(file.c_str(), TRUE)))
+  if (FAILED(hr) || FAILED(s->Commit()))
     return false;
-  SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, file.c_str(), nullptr);
   PWSTR roaming = nullptr;
   if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &roaming))) {
     auto pinned = fs::path(roaming) / L"Microsoft/Internet Explorer/Quick Launch/User Pinned/TaskBar";
@@ -95,6 +113,12 @@ bool make_link(int group, bool force) {
         SHChangeNotify(SHCNE_UPDATEITEM, SHCNF_PATHW, entry.path().c_str(), nullptr);
       }
   }
+  const bool replacing = fs::exists(file, ec);
+  Str staged = file + L".tmp.lnk";
+  if (FAILED(f->Save(staged.c_str(), FALSE)) ||
+      !MoveFileExW(staged.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    return false;
+  SHChangeNotify(replacing ? SHCNE_UPDATEITEM : SHCNE_CREATE, SHCNF_PATHW, file.c_str(), nullptr);
   for (auto &e : fs::directory_iterator(dir, ec)) {
     Str stem = e.path().stem().wstring();
     if (stem.size() > 5 && stem.rfind(L"icon-", 0) == 0 &&
@@ -141,16 +165,25 @@ static Str resolved(const Str &target) {
   ComPtr<IShellLinkW> l;
   ComPtr<IPersistFile> f;
   wchar_t p[32768]{};
-  if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&l))) &&
-      SUCCEEDED(l.As(&f)) && SUCCEEDED(f->Load(target.c_str(), STGM_READ)) &&
-      SUCCEEDED(l->GetPath(p, 32768, nullptr, SLGP_RAWPATH)) && *p)
+  if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&l))) ||
+      FAILED(l.As(&f)) || FAILED(f->Load(target.c_str(), STGM_READ)))
+    return target;
+  if (SUCCEEDED(l->GetPath(p, 32768, nullptr, SLGP_RAWPATH)) && *p)
     return p;
-  return target;
+  ComPtr<IPropertyStore> store;
+  PROPVARIANT value{};
+  Str key = target;
+  if (SUCCEEDED(l.As(&store)) && SUCCEEDED(store->GetValue(PKEY_AppUserModel_ID, &value)) &&
+      value.vt == VT_LPWSTR && value.pwszVal)
+    key = Str(L"shell:AppsFolder\\") + value.pwszVal;
+  PropVariantClear(&value);
+  return key;
 }
 struct Scan {
   std::vector<Str> keys;
   std::vector<std::vector<WindowInfo>> rows;
   std::map<DWORD, Str> paths;
+  ComPtr<IVirtualDesktopManager> desktops;
 };
 std::vector<std::vector<WindowInfo>> scan_windows() {
   Scan s;
@@ -165,8 +198,17 @@ std::vector<std::vector<WindowInfo>> scan_windows() {
           return TRUE;
         DWORD cloaked = 0;
         DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-        if (cloaked)
-          return TRUE;
+        if (cloaked) {
+          if (!IsIconic(h))
+            return TRUE;
+          if (!s.desktops)
+            CoCreateInstance(CLSID_VirtualDesktopManager, nullptr, CLSCTX_INPROC_SERVER,
+                             IID_PPV_ARGS(&s.desktops));
+          BOOL current = FALSE;
+          if (!s.desktops || FAILED(s.desktops->IsWindowOnCurrentVirtualDesktop(h, &current)) ||
+              !current)
+            return TRUE;
+        }
         wchar_t title[1024]{};
         if (!GetWindowTextW(h, title, 1024))
           return TRUE;
@@ -245,151 +287,4 @@ bool activate(int index, int mode, HWND selected) {
   return reinterpret_cast<INT_PTR>(ShellExecuteW(
              ui.hwnd, mode == 2 || get(L"admin", index) == L"1" ? L"runas" : L"open", target.c_str(),
              args.c_str(), cwd.empty() ? nullptr : cwd.c_str(), SW_SHOWNORMAL)) > 32;
-}
-bool fullscreen(HMONITOR mon) {
-  QUERY_USER_NOTIFICATION_STATE state{};
-  HWND foreground = GetForegroundWindow();
-  if (foreground && SUCCEEDED(SHQueryUserNotificationState(&state)) &&
-      state == QUNS_RUNNING_D3D_FULL_SCREEN &&
-      MonitorFromWindow(foreground, MONITOR_DEFAULTTONULL) == mon)
-    return true;
-  struct Check {
-    HMONITOR mon;
-    RECT bounds;
-    bool full = false;
-  } c{mon};
-  MONITORINFO mi{sizeof(mi)};
-  GetMonitorInfoW(mon, &mi);
-  c.bounds = mi.rcMonitor;
-  EnumWindows(
-      [](HWND h, LPARAM arg) -> BOOL {
-        auto &c = *reinterpret_cast<Check *>(arg);
-        if (!IsWindowVisible(h) || IsIconic(h) || h == ui.hwnd ||
-            MonitorFromWindow(h, MONITOR_DEFAULTTONULL) != c.mon)
-          return TRUE;
-        wchar_t cls[128];
-        GetClassNameW(h, cls, 128);
-        if (!wcscmp(cls, L"WorkerW") || !wcscmp(cls, L"Progman") || wcsstr(cls, L"TrayWnd") ||
-            GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)
-          return TRUE;
-        DWORD hidden = 0;
-        DwmGetWindowAttribute(h, DWMWA_CLOAKED, &hidden, sizeof(hidden));
-        if (hidden)
-          return TRUE;
-        RECT r{};
-        GetWindowRect(h, &r);
-        auto b = c.bounds;
-        c.full = r.left <= b.left && r.top <= b.top && r.right >= b.right && r.bottom >= b.bottom &&
-                 !(IsZoomed(h) && (GetWindowLongPtrW(h, GWL_STYLE) & WS_CAPTION) == WS_CAPTION);
-        return FALSE;
-      },
-      reinterpret_cast<LPARAM>(&c));
-  return c.full;
-}
-static std::mutex watchLock;
-static std::vector<RECT> bars;
-void refresh_taskbars() {
-  std::vector<RECT> found;
-  for (const wchar_t *cls : {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"}) {
-    HWND bar = nullptr;
-    while ((bar = FindWindowExW(nullptr, bar, cls, nullptr))) {
-      RECT r{};
-      if (GetWindowRect(bar, &r))
-        found.push_back(r);
-    }
-  }
-  std::lock_guard<std::mutex> guard(watchLock);
-  bars = std::move(found);
-}
-static std::vector<std::pair<Str, Str>> identities;
-void watch(HWND h) {
-  refresh_taskbars();
-  std::vector<std::pair<Str, Str>> groups;
-  for (int i = 0; i < num(L"groups"); i++)
-    groups.push_back({get(L"group-id", i), get(L"group-name", i)});
-  {
-    std::lock_guard<std::mutex> guard(watchLock);
-    identities = groups;
-  }
-  static bool started = false;
-  if (started)
-    return;
-  started = true;
-  std::thread([h] {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    ComPtr<IUIAutomation> uia;
-    POINT last{LONG_MIN, 0};
-    ULONGLONG since = 0;
-    bool sent = false;
-    while (IsWindow(h)) {
-      Sleep(60);
-      POINT p{};
-      GetCursorPos(&p);
-      bool inside = false;
-      {
-        std::lock_guard<std::mutex> guard(watchLock);
-        inside = std::any_of(bars.begin(), bars.end(), [p](const RECT &r) { return PtInRect(&r, p); });
-      }
-      if (!inside) {
-        sent = false;
-        last.x = LONG_MIN;
-        continue;
-      }
-      if (last.x != p.x || last.y != p.y) {
-        last = p;
-        since = GetTickCount64();
-        sent = false;
-      }
-      extern int hover_delay(bool);
-      if (sent ||
-          GetTickCount64() - since < (UINT)hover_delay((GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0))
-        continue;
-      sent = true;
-      HWND root = GetAncestor(WindowFromPoint(p), GA_ROOT);
-      wchar_t cls[80]{};
-      GetClassNameW(root, cls, 80);
-      if (wcscmp(cls, L"Shell_TrayWnd") && wcscmp(cls, L"Shell_SecondaryTrayWnd"))
-        continue;
-      if (!uia && FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
-                                          IID_PPV_ARGS(&uia))))
-        continue;
-      ComPtr<IUIAutomationElement> e;
-      ComPtr<IUIAutomationTreeWalker> walker;
-      uia->get_ControlViewWalker(&walker);
-      if (FAILED(uia->ElementFromPoint(p, &e)))
-        continue;
-      for (int k = 0; e && k < 5; k++) {
-        BSTR name = nullptr, id = nullptr;
-        e->get_CurrentName(&name);
-        e->get_CurrentAutomationId(&id);
-        Str n = name ? name : L"", a = id ? id : L"";
-        SysFreeString(name);
-        SysFreeString(id);
-        Str match;
-        {
-          std::lock_guard<std::mutex> guard(watchLock);
-          for (auto &g : identities)
-            if (a == group_appid(g.first) || a == L"Appid: " + group_appid(g.first) || n == g.second) {
-              match = g.first;
-              break;
-            }
-        }
-        if (!match.empty()) {
-          auto hit = std::make_unique<Hit>();
-          hit->id = match;
-          hit->point = p;
-          if (SUCCEEDED(e->get_CurrentBoundingRectangle(&hit->rect)) &&
-              PostMessageW(h, WM_HIT, 0, (LPARAM)hit.get()))
-            hit.release();
-          break;
-        }
-        ComPtr<IUIAutomationElement> parent;
-        if (!walker || FAILED(walker->GetParentElement(e.Get(), &parent)))
-          break;
-        e = parent;
-      }
-    }
-    uia.Reset();
-    CoUninitialize();
-  }).detach();
 }
