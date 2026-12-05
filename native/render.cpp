@@ -357,16 +357,16 @@ void render() {
     comp->Commit();
 }
 extern "C" bool bs_svg(const wchar_t *, BYTE *);
-static bool svg_image(const Str &file, ID2D1RenderTarget *t, Box area) {
+static ComPtr<ID2D1Bitmap> icon_bitmap(ID2D1RenderTarget *t, const Str &file) {
+  if (_wcsicmp(PathFindExtensionW(file.c_str()), L".svg"))
+    return bitmap(t, file, true);
   std::vector<BYTE> pixels(256 * 256 * 4);
   if (!bs_svg(file.c_str(), pixels.data()))
-    return false;
+    return {};
   ComPtr<ID2D1Bitmap> bmp;
   auto prop = BitmapProperties(PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-  if (FAILED(t->CreateBitmap(SizeU(256, 256), pixels.data(), 1024, prop, &bmp)))
-    return false;
-  t->DrawBitmap(bmp.Get(), rect(area));
-  return true;
+  t->CreateBitmap(SizeU(256, 256), pixels.data(), 1024, prop, &bmp);
+  return bmp;
 }
 
 bool valid_icon_file(const Str &path) {
@@ -395,10 +395,11 @@ bool write_icon(const Str &path) {
   rt->Clear(ColorF(0, 0.f));
   auto mode = get(L"mode"), file = get(L"glyph"), tint = get(L"tint");
   unsigned color = tint.size() == 7 ? wcstoul(tint.c_str() + 1, nullptr, 16) : 0x4579ba;
-  if (!file.empty() && !valid_icon_file(file)) {
+  ComPtr<ID2D1Bitmap> symbol;
+  if (mode != L"auto_2x2" && !file.empty())
+    symbol = icon_bitmap(rt.Get(), file);
+  if (!symbol)
     mode = L"auto_2x2";
-    file.clear();
-  }
   if (mode != L"custom_raw") {
     D2D1_GRADIENT_STOP stops[] = {{0, ColorF(color, .76f)}, {1, ColorF(color, .99f)}};
     ComPtr<ID2D1GradientStopCollection> sc;
@@ -423,24 +424,12 @@ bool write_icon(const Str &path) {
                            rect({tile.x + (k % 2) * 42.f, tile.y + (k / 2) * 42.f, 40, 40}));
         }
     }
-  } else if (!file.empty()) {
-    Box area = mode == L"custom_raw" ? Box{0, 0, 256, 256} : Box{68, 68, 120, 120};
-    auto bmp = bitmap(rt.Get(), file, true);
-    if (bmp) {
-      auto size = bmp->GetSize();
-      float scale = std::min(area.w / size.width, area.h / size.height);
-      float w = size.width * scale, h = size.height * scale;
-      rt->DrawBitmap(bmp.Get(), rect({area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h}));
-    } else if (!svg_image(file, rt.Get(), area)) {
-      rt->EndDraw();
-      return false;
-    }
   } else {
-    ComPtr<ID2D1SolidColorBrush> b;
-    rt->CreateSolidColorBrush(ColorF(0xffffff), &b);
-    rt->DrawLine(Point2F(77, 92), Point2F(113, 127), b.Get(), 13);
-    rt->DrawLine(Point2F(113, 127), Point2F(77, 163), b.Get(), 13);
-    fill(rt.Get(), {128, 151, 53, 12}, 5, 0xffffff);
+    Box area = mode == L"custom_raw" ? Box{0, 0, 256, 256} : Box{68, 68, 120, 120};
+    auto size = symbol->GetSize();
+    float scale = std::min(area.w / size.width, area.h / size.height);
+    float w = size.width * scale, h = size.height * scale;
+    rt->DrawBitmap(symbol.Get(), rect({area.x + (area.w - w) / 2, area.y + (area.h - h) / 2, w, h}));
   }
   if (FAILED(rt->EndDraw()))
     return false;

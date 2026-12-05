@@ -317,7 +317,8 @@ static void menu(POINT p, bool manager, int item = -1) {
     add(15, L"固定此分组到任务栏…");
     HMENU sub = CreatePopupMenu();
     AppendMenuW(sub, MF_STRING, 20, L"应用拼图");
-    AppendMenuW(sub, MF_STRING, 21, L"主题底板 · 终端");
+    for (int i = 0; i < num(L"presets"); i++)
+      AppendMenuW(sub, MF_STRING, 30 + i, (L"主题底板 · " + get(L"preset-label", i)).c_str());
     AppendMenuW(sub, MF_STRING, 22, L"主题底板 · 自选符号…");
     AppendMenuW(sub, MF_STRING, 23, L"自定义图标…");
     AppendMenuW(sub, MF_SEPARATOR, 0, nullptr);
@@ -328,7 +329,10 @@ static void menu(POINT p, bool manager, int item = -1) {
   int id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, ui.hwnd, nullptr);
   bool startup = (GetMenuState(m, 6, MF_BYCOMMAND) & MF_CHECKED) != 0;
   DestroyMenu(m);
-  if (id >= 1000) {
+  if (id >= 30 && id < 30 + num(L"presets")) {
+    if (edit(L"appearance", 1, 0, get(L"preset-path", id - 30)))
+      flush_icons();
+  } else if (id >= 1000) {
     if (manager)
       show(id - 1000, click_anchor(p), true);
     else if (item >= 0 && id - 1000 < static_cast<int>(windowMenu.size()) &&
@@ -417,7 +421,6 @@ static void menu(POINT p, bool manager, int item = -1) {
       break;
     }
     case 20:
-    case 21:
     case 22:
     case 23: {
       Str path;

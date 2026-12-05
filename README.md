@@ -28,6 +28,8 @@
 
 每组包含一个或多个标签，标签内可放 `win32`、`uwp`、`folder` 和 `subgroup` 类型的项目。传统应用可设置 `target`、`args`、`working_dir`、`run_as_admin`，商店应用使用 `aumid`。
 
+打开面板底部的 **··· → 分组外观**，可以直接选用终端、日常、设计或影音符号，再选择底板颜色。四个预设都内嵌在 EXE 中，配置示例中的 `assets/glyphs/terminal.svg` 可直接使用。
+
 | 字段 | 默认值及用途 |
 | --- | --- |
 | `settings.grid_rows` | 3，可改为 4，每行三列 |

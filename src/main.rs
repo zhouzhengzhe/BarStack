@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod glyphs;
 mod model;
 mod placement;
 use model::*;
@@ -102,8 +103,13 @@ unsafe extern "C" fn bs_get(key: *const u16, index: i32, child: i32) -> *const u
             }
             "mode" => g.icon.mode.clone(),
             "tint" => g.icon.tint.clone(),
+            "presets" => glyphs::PRESETS.len().to_string(),
+            "preset-label" => glyphs::PRESETS.get(i).map_or("", |p| p.label).into(),
+            "preset-path" => glyphs::PRESETS.get(i).map_or("", |p| p.path).into(),
             "glyph" => {
-                if g.icon.glyph_path.is_empty() {
+                if g.icon.glyph_path.is_empty() && g.icon.mode == "container_glyph" {
+                    s.dir.join(glyphs::PRESETS[0].path).to_string_lossy().into()
+                } else if g.icon.glyph_path.is_empty() {
                     String::new()
                 } else {
                     s.dir.join(&g.icon.glyph_path).to_string_lossy().into()
@@ -192,10 +198,23 @@ unsafe extern "C" fn bs_edit(op: *const u16, a: i32, b: i32, value: *const u16) 
 #[no_mangle]
 unsafe extern "C" fn bs_svg(path: *const u16, pixels: *mut u8) -> bool {
     use resvg::{tiny_skia, usvg};
-    let Ok(input) = std::fs::read(string(path)) else {
-        return false;
+    let path = PathBuf::from(string(path));
+    let data;
+    let input = match std::fs::read(&path) {
+        Ok(bytes) => {
+            data = bytes;
+            data.as_slice()
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let Some(svg) = STATE.with(|s| glyphs::embedded(&s.borrow().as_ref()?.dir, &path))
+            else {
+                return false;
+            };
+            svg
+        }
+        Err(_) => return false,
     };
-    let Ok(tree) = usvg::Tree::from_data(&input, &usvg::Options::default()) else {
+    let Ok(tree) = usvg::Tree::from_data(input, &usvg::Options::default()) else {
         return false;
     };
     let Some(mut target) = tiny_skia::Pixmap::new(256, 256) else {

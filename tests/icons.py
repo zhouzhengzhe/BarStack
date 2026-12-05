@@ -35,9 +35,19 @@ def exercise(exe, home):
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8"><rect width="8" height="8" fill="#f00"/></svg>'
     )
     groups = []
+    presets = {
+        "terminal": (100, 110),
+        "daily": (100, 128),
+        "design": (88, 168),
+        "media": (128, 128),
+    }
     for name, mode, asset in (
         ("raw", "custom_raw", "green.png"),
         ("symbol", "container_glyph", "red.svg"),
+        *((name, "container_glyph", f"assets/glyphs/{name}.svg") for name in presets),
+        ("default", "container_glyph", ""),
+        ("missing", "custom_raw", "absent.png"),
+        ("auto", "auto_2x2", ""),
     ):
         groups.append(
             {
@@ -53,7 +63,9 @@ def exercise(exe, home):
     h = None
     try:
         h = wait(lambda: window(proc.pid, "BarStack.Flyout"), "icon host")
-        for name in ("raw", "symbol"):
+        frames = {}
+        for group in groups:
+            name = group["name"]
             wait(
                 lambda: (home / "Programs" / "BarStack" / (name + ".lnk")).is_file(),
                 "linked " + name,
@@ -61,22 +73,34 @@ def exercise(exe, home):
             data = next((home / "Groups" / name).glob("*.ico")).read_bytes()
             length, offset = struct.unpack_from("<II", data, 14)
             image = home / (name + ".png")
-            image.write_bytes(data[offset : offset + length])
-            probe = "Add-Type -AssemblyName System.Drawing; $b=[Drawing.Bitmap]::new($env:BS_ICON);foreach($n in 0,128){$p=$b.GetPixel($n,$n);'{0},{1},{2},{3}' -f $p.R,$p.G,$p.B,$p.A};$b.Dispose()"
+            frames[name] = data[offset : offset + length]
+            if name in ("default", "missing", "auto"):
+                continue
+            image.write_bytes(frames[name])
+            x, y = presets.get(name, (128, 128))
+            probe = "Add-Type -AssemblyName System.Drawing; $b=[Drawing.Bitmap]::new($env:BS_ICON);foreach($p in $b.GetPixel(0,0),$b.GetPixel([int]$env:BS_X,[int]$env:BS_Y)){'{0},{1},{2},{3}' -f $p.R,$p.G,$p.B,$p.A};$b.Dispose()"
             colors = (
                 subprocess.check_output(
                     ["powershell", "-NoProfile", "-Command", probe],
-                    env=dict(env, BS_ICON=str(image)),
+                    env=dict(env, BS_ICON=str(image), BS_X=str(x), BS_Y=str(y)),
                 )
                 .decode("ascii")
                 .splitlines()
             )
             if name == "raw":
                 assert colors == ["0,255,0,255"] * 2, colors
-            else:
+            elif name == "symbol":
                 assert colors[0].endswith(",0") and colors[1] == "255,0,0,255", colors
+            else:
+                assert colors[0].endswith(",0") and colors[1] == "255,255,255,255", (
+                    name,
+                    colors,
+                )
+        assert len({frames[name] for name in presets}) == len(presets)
+        assert frames["default"] == frames["terminal"]
+        assert frames["missing"] == frames["auto"]
         print(
-            "PASS  transparent container edge, SVG symbol color, custom image without container"
+            "PASS  four embedded glyphs, legacy default, missing-image fallback, custom SVG and raw PNG"
         )
     finally:
         if h:
