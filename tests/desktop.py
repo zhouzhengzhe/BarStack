@@ -147,7 +147,27 @@ def scenario(exe, home):
             mouse(0x202, 330, 88)
             wait(lambda: not dev_tabs()[1]["items"], "remove on drag out")
             assert folder.is_dir()
-            print("PASS  OLE folder drop, hover transfer across tabs, drag-out removal")
+            invalid = home / "unsupported.txt"
+            invalid.write_text("test")
+            before = read()
+            reject = subprocess.Popen(
+                [sys.argv[2], str(invalid), str(x), str(y), str(h), "--expect-none"],
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            try:
+                dialog = wait(
+                    lambda: window(process.pid, "#32770"), "unsupported type message"
+                )
+                u.PostMessageW(dialog, 0x111, 1, 0)  # IDOK
+                assert reject.wait(timeout=5) == 0, "rejected drop must report no copy"
+            finally:
+                if reject.poll() is None:
+                    reject.terminate()
+                    reject.wait()
+            assert before == read() and invalid.exists()
+            print(
+                "PASS  OLE folder drop, rejected file, hover transfer across tabs, drag-out removal"
+            )
         u.SendMessageW(h, WM_KEYDOWN, 27, 0)
         for group in ("dev", "daily"):
             link = links / ({"daily": "日常", "dev": "研发"}[group] + ".lnk")

@@ -78,7 +78,7 @@ void layout();
 HBITMAP shell_image(const Str &target, int size);
 bool write_icon(const Str &path);
 bool valid_icon_file(const Str &path);
-void add_files(const std::vector<Str> &files, POINT screen);
+bool add_files(const std::vector<Str> &files, POINT screen);
 void drag_position(POINT screen, bool external);
 HRESULT register_drop(HWND hwnd);
 void refresh();

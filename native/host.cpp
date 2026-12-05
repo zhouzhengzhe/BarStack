@@ -192,15 +192,19 @@ static void changed() {
   SetTimer(ui.hwnd, SAVE_ICON, 500, nullptr);
   refresh();
 }
-void add_files(const std::vector<Str> &files, POINT p) {
+bool add_files(const std::vector<Str> &files, POINT p) {
   ScreenToClient(ui.hwnd, &p);
   int i = hit(ui.cells, p);
   if (i < 0)
     i = num(L"count");
+  const int start = i;
   for (auto &f : files)
     if (edit(L"add", i, 0, f))
       ++i;
+  if (i == start)
+    return false;
   changed();
+  return true;
 }
 static int destTab = -1;
 static bool tabTransferred = false;

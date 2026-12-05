@@ -40,8 +40,9 @@ public:
   HRESULT STDMETHODCALLTYPE Drop(IDataObject *d, DWORD, POINTL p, DWORD *e) override {
     FORMATETC f{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
     STGMEDIUM m{};
+    bool canCopy = (*e & DROPEFFECT_COPY) != 0;
     *e = DROPEFFECT_NONE;
-    if (accepted && SUCCEEDED(d->GetData(&f, &m))) {
+    if (accepted && canCopy && SUCCEEDED(d->GetData(&f, &m))) {
       auto drop = (HDROP)m.hGlobal;
       std::vector<Str> files;
       for (UINT i = 0; i < DragQueryFileW(drop, 0xffffffff, nullptr, 0); ++i) {
@@ -50,9 +51,9 @@ public:
         DragQueryFileW(drop, i, path.data(), n + 1);
         files.emplace_back(path.data());
       }
-      add_files(files, {p.x, p.y});
       ReleaseStgMedium(&m);
-      *e = DROPEFFECT_COPY;
+      if (add_files(files, {p.x, p.y}))
+        *e = DROPEFFECT_COPY;
     }
     return DragLeave();
   }
