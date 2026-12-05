@@ -11,6 +11,7 @@
 #include <fstream>
 #include <cmath>
 #include <filesystem>
+#include <future>
 using namespace D2D1;
 static ComPtr<ID2D1Factory1> factory;
 static ComPtr<IWICImagingFactory> wic;
@@ -89,23 +90,45 @@ void release_idle_graphics() {
   for (auto dll : {"DWrite.dll", "dcomp.dll", "d2d1.dll", "d3d11.dll"})
     __FUnloadDelayLoadedDLL2(dll);
 }
-static bool device() {
-  if (dc && swapchain)
-    return true;
-  if (!imaging() || !text_formats())
-    return false;
+static ComPtr<ID3D11Device> create_gpu() {
   ComPtr<ID3D11Device> d3;
   HRESULT hr =
       D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                         nullptr, 0, D3D11_SDK_VERSION, &d3, nullptr, nullptr);
   if (FAILED(hr))
-    hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                           nullptr, 0, D3D11_SDK_VERSION, &d3, nullptr, nullptr);
+    D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                      nullptr, 0, D3D11_SDK_VERSION, &d3, nullptr, nullptr);
+  return d3;
+}
+static ComPtr<IWICBitmapSource> image_source(const Str &path, bool file);
+static ComPtr<ID2D1Bitmap> upload(ID2D1RenderTarget *target, IWICBitmapSource *src);
+static bool device() {
+  if (dc && swapchain)
+    return true;
+  if (!imaging())
+    return false;
+  // The driver needs no HWND. Keep Shell extensions and WIC objects on their original STA.
+  auto gpu = std::async(create_gpu);
+  std::map<Str, ComPtr<IWICBitmapSource>> sources;
+  auto load = [&](const Str &path) {
+    if (!path.empty() && !sources.count(path))
+      sources.emplace(path, image_source(path, false));
+  };
+  for (const auto &cell : ui.cells) {
+    if (get(L"kind", cell.index) == L"subgroup") {
+      for (int child = 0; child < 4; ++child)
+        load(get(L"target", cell.index, child));
+    } else
+      load(get(L"target", cell.index));
+  }
+  if (!text_formats())
+    return false;
+  auto d3 = gpu.get();
   ComPtr<IDXGIDevice> dx;
   ComPtr<ID2D1Device> d2;
   ComPtr<IDXGIAdapter> a;
   ComPtr<IDXGIFactory2> f;
-  if (FAILED(hr) || FAILED(d3.As(&dx)) || FAILED(factory->CreateDevice(dx.Get(), &d2)) ||
+  if (!d3 || FAILED(d3.As(&dx)) || FAILED(factory->CreateDevice(dx.Get(), &d2)) ||
       FAILED(d2->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &dc)) ||
       FAILED(dx->GetAdapter(&a)) || FAILED(a->GetParent(IID_PPV_ARGS(&f))))
     return false;
@@ -129,6 +152,8 @@ static bool device() {
     reset_renderer();
     return false;
   }
+  for (auto &[path, source] : sources)
+    images.emplace(path, upload(dc.Get(), source.Get()));
   return true;
 }
 void resize_renderer() {
@@ -158,7 +183,7 @@ static void label(Str s, Box r, unsigned rgb, bool centered = true, bool strong 
   if (SUCCEEDED(dc->CreateSolidColorBrush(ColorF(rgb), &b)))
     dc->DrawTextW(s.c_str(), (UINT)s.size(), fmt.Get(), rect(r), b.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
-static ComPtr<ID2D1Bitmap> bitmap(ID2D1RenderTarget *t, const Str &path, bool file = false) {
+static ComPtr<IWICBitmapSource> image_source(const Str &path, bool file) {
   ComPtr<IWICBitmapSource> src;
   if (file) {
     ComPtr<IWICBitmapDecoder> dec;
@@ -187,13 +212,19 @@ static ComPtr<ID2D1Bitmap> bitmap(ID2D1RenderTarget *t, const Str &path, bool fi
       DeleteObject(h);
     }
   }
+  return src;
+}
+static ComPtr<ID2D1Bitmap> upload(ID2D1RenderTarget *t, IWICBitmapSource *src) {
   ComPtr<IWICFormatConverter> cv;
   ComPtr<ID2D1Bitmap> out;
   if (src && SUCCEEDED(wic->CreateFormatConverter(&cv)) &&
-      SUCCEEDED(cv->Initialize(src.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+      SUCCEEDED(cv->Initialize(src, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
                                nullptr, 0, WICBitmapPaletteTypeCustom)))
     t->CreateBitmapFromWicBitmap(cv.Get(), &out);
   return out;
+}
+static ComPtr<ID2D1Bitmap> bitmap(ID2D1RenderTarget *t, const Str &path, bool file = false) {
+  return upload(t, image_source(path, file).Get());
 }
 static void app_icon(Str target, Box b) {
   if (target.empty())

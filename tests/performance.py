@@ -46,6 +46,15 @@ def report_memory(process, label):
     )
 
 
+def cpu_seconds(process):
+    created, exited, kernel, user = (c.c_uint64() for _ in range(4))
+    if not c.windll.kernel32.GetProcessTimes(
+        process, c.byref(created), c.byref(exited), c.byref(kernel), c.byref(user)
+    ):
+        raise c.WinError()
+    return (kernel.value + user.value) / 10_000_000
+
+
 def measure(exe, home):
     env = dict(os.environ, BARSTACK_HOME=str(home))
     proc = subprocess.Popen([exe, "--daemon"], env=env)
@@ -76,7 +85,10 @@ def measure(exe, home):
         )
         time.sleep(4)
         report_memory(handle, "Hidden 4 s")
+        idle_start, cpu_start = time.perf_counter(), cpu_seconds(handle)
         time.sleep(20)
+        idle_cpu = (cpu_seconds(handle) - cpu_start) / (time.perf_counter() - idle_start)
+        print(f"Hidden CPU over 20 s: {idle_cpu:.2%} of one core", flush=True)
         report_memory(handle, "Hidden 24 s")
     finally:
         if hwnd:

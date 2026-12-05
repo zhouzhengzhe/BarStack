@@ -12,6 +12,7 @@
 State ui;
 static std::atomic<int> openDelay{200};
 static bool menuOpen = false, hoverSuppressed = false;
+static bool releaseGraphicsPending = false;
 static POINT suppressAt{};
 static ULONGLONG anchorDismissed = 0;
 static int dismissedGroup = -1;
@@ -488,6 +489,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     int g = group_index(hit->id);
     if (g < 0)
       return 0;
+    KillTimer(h, RELEASE_GRAPHICS);
     edit(L"group", g);
     ui.page = ui.tabStart = 0;
     ui.windows.clear();
@@ -499,6 +501,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     SetWindowPos(h, nullptr, hit->rect.left, hit->rect.top, lround(ui.width * ui.scale),
                  lround(ui.height * ui.scale), SWP_NOACTIVATE | SWP_NOZORDER);
     render();
+    releaseGraphicsPending = false;
     SetTimer(h, RELEASE_GRAPHICS, 2000, nullptr);
     return 0;
   }
@@ -545,10 +548,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
   case WM_TIMER:
     if (w == RELEASE_GRAPHICS) {
       KillTimer(h, w);
-      if (!IsWindowVisible(h)) {
-        release_idle_graphics();
-        CoFreeUnusedLibrariesEx(0, 0);
-      }
+      releaseGraphicsPending = true;
       return 0;
     }
     if (w == SAVE_ICON) {
@@ -815,6 +815,14 @@ int run_desktop(const Str &cmd, const Str &pipe) {
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
+    // A Shell extension may pump messages inside a paint. Unload only after that call returns.
+    if (releaseGraphicsPending) {
+      releaseGraphicsPending = false;
+      if (!IsWindowVisible(ui.hwnd)) {
+        release_idle_graphics();
+        CoFreeUnusedLibrariesEx(0, 0);
+      }
+    }
   }
   reset_renderer();
   if (tray.hIcon)
