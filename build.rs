@@ -4,6 +4,12 @@ fn main() {
     println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
     println!("cargo:rerun-if-changed=assets/app.manifest");
     println!("cargo:rerun-if-changed=native");
+    // A --toggle client only sends IPC. Load the graphics stack in the rendering process on demand.
+    println!("cargo:rustc-link-lib=delayimp");
+    println!("cargo:rustc-link-arg=/DELAY:UNLOAD");
+    for dll in ["d3d11.dll", "dcomp.dll", "d2d1.dll", "DWrite.dll"] {
+        println!("cargo:rustc-link-arg=/DELAYLOAD:{dll}");
+    }
     cc::Build::new()
         .cpp(true)
         .std("c++17")

@@ -2,6 +2,7 @@
 #include <d2d1_3.h>
 #include <d2d1helper.h>
 #include <dwrite.h>
+#include <delayimp.h>
 #include <d3d11.h>
 #include <dcomp.h>
 #include <wincodec.h>
@@ -22,12 +23,15 @@ static ComPtr<IDCompositionVisual> visual;
 static ComPtr<IDCompositionEffectGroup> opacity;
 static std::map<Str, ComPtr<ID2D1Bitmap>> images;
 static ComPtr<IDWriteTextFormat> normal, captionFont;
-static bool factories() {
+static bool imaging() {
   if (!factory && FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())))
     return false;
   if (!wic && FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                       IID_PPV_ARGS(&wic))))
     return false;
+  return true;
+}
+static bool text_formats() {
   if (!dw && FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED, __uuidof(IDWriteFactory),
                                         (IUnknown **)dw.GetAddressOf())))
     return false;
@@ -79,10 +83,16 @@ void reset_renderer() {
   wic.Reset();
   factory.Reset();
 }
+void release_idle_graphics() {
+  reset_renderer();
+  // Call only from the idle UI thread, after render and icon writers have returned.
+  for (auto dll : {"DWrite.dll", "dcomp.dll", "d2d1.dll", "d3d11.dll"})
+    __FUnloadDelayLoadedDLL2(dll);
+}
 static bool device() {
   if (dc && swapchain)
     return true;
-  if (!factories())
+  if (!imaging() || !text_formats())
     return false;
   ComPtr<ID3D11Device> d3;
   HRESULT hr =
@@ -360,7 +370,7 @@ static bool svg_image(const Str &file, ID2D1RenderTarget *t, Box area) {
 }
 
 bool valid_icon_file(const Str &path) {
-  if (!factories())
+  if (!imaging())
     return false;
   if (_wcsicmp(PathFindExtensionW(path.c_str()), L".svg") == 0) {
     std::vector<BYTE> pixels(256 * 256 * 4);
@@ -373,7 +383,7 @@ bool valid_icon_file(const Str &path) {
          SUCCEEDED(decoder->GetFrame(0, &frame));
 }
 bool write_icon(const Str &path) {
-  if (!factories())
+  if (!imaging())
     return false;
   ComPtr<IWICBitmap> canvas;
   ComPtr<ID2D1RenderTarget> rt;

@@ -72,6 +72,7 @@ struct Hit {
 constexpr UINT WM_HIT = WM_APP + 2, WM_COMMANDLINE = WM_APP + 3, WM_WINDOWS = WM_APP + 4;
 void render();
 void reset_renderer();
+void release_idle_graphics();
 void resize_renderer();
 void layout();
 HBITMAP shell_image(const Str &target, int size);

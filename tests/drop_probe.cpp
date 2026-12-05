@@ -7,8 +7,10 @@
 using Microsoft::WRL::ComPtr;
 class Source final : public IDropSource {
   ULONGLONG start = GetTickCount64();
+  HWND target;
 
 public:
+  explicit Source(HWND window) : target(window) {}
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void **out) override {
     *out = (id == IID_IDropSource || id == IID_IUnknown) ? this : nullptr;
     return *out ? S_OK : E_NOINTERFACE;
@@ -21,16 +23,20 @@ public:
   HRESULT STDMETHODCALLTYPE QueryContinueDrag(BOOL cancel, DWORD) override {
     if (cancel)
       return DRAGDROP_S_CANCEL;
-    return GetTickCount64() - start >= 350 ? DRAGDROP_S_DROP : S_OK;
+    if (GetTickCount64() - start < 350)
+      return S_OK;
+    POINT p{};
+    GetCursorPos(&p);
+    return GetAncestor(WindowFromPoint(p), GA_ROOT) == target ? DRAGDROP_S_DROP : DRAGDROP_S_CANCEL;
   }
 };
 int wmain(int argc, wchar_t **argv) {
-  if (argc != 4 || FAILED(OleInitialize(nullptr)))
+  if (argc != 5 || FAILED(OleInitialize(nullptr)))
     return 1;
   SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   ComPtr<IShellItem> item;
   ComPtr<IDataObject> data;
-  Source source;
+  Source source(reinterpret_cast<HWND>(_wcstoui64(argv[4], nullptr, 10)));
   if (FAILED(
           SHCreateItemFromParsingName(argv[1], nullptr, IID_PPV_ARGS(&item))) ||
       FAILED(

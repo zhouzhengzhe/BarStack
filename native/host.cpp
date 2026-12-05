@@ -543,7 +543,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (w == RELEASE_GRAPHICS) {
       KillTimer(h, w);
       if (!IsWindowVisible(h)) {
-        reset_renderer();
+        release_idle_graphics();
         CoFreeUnusedLibrariesEx(0, 0);
       }
       return 0;
@@ -779,7 +779,7 @@ int run_desktop(const Str &cmd, const Str &pipe) {
     }
   }
   edit(L"group", 0);
-  reset_renderer();
+  release_idle_graphics();
   taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
   tray.cbSize = sizeof(tray);
   tray.hWnd = ui.hwnd;

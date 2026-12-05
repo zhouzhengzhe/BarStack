@@ -89,20 +89,23 @@ def exercise(exe, home):
             subprocess.run([exe, "--toggle", "qa"], env=env, timeout=4, check=True)
             wait(lambda: u.IsWindowVisible(host), "open group")
             dpi = u.GetDpiForWindow(host) / 96
-            p = w.POINT(round(60 * dpi), round(88 * dpi))
-            u.ClientToScreen(host, c.byref(p))
-            u.SetCursorPos(p.x, p.y)
-            u.WindowFromPoint.argtypes = [w.POINT]
-            assert u.GetAncestor(u.WindowFromPoint(p), 2) == host, "flyout obscured"
-            if keys:
-                u.keybd_event(17, 0, 0, 0)
-            try:
+            if u.GetForegroundWindow() != host:
+                # A background test runner cannot transfer foreground permission via IPC.
+                # Focus the empty strip below the tabs before exercising the command.
+                p = w.POINT(round(120 * dpi), round(47 * dpi))
+                u.ClientToScreen(host, c.byref(p))
+                u.SetCursorPos(p.x, p.y)
+                u.WindowFromPoint.argtypes = [w.POINT]
+                assert u.GetAncestor(u.WindowFromPoint(p), 2) == host, "flyout obscured"
                 u.mouse_event(2, 0, 0, 0, 0)
-                time.sleep(0.04)
                 u.mouse_event(4, 0, 0, 0, 0)
-            finally:
-                if keys:
-                    u.keybd_event(17, 0, 2, 0)
+                wait(lambda: u.GetForegroundWindow() == host, "test flyout has focus")
+                # Activation is delivered on mouse-down. Let the queued mouse-up finish
+                # before synchronous test messages start the next click.
+                time.sleep(0.15)
+            point = round(60 * dpi) | (round(88 * dpi) << 16)
+            u.SendMessageW(host, 0x201, 1 | keys, point)
+            u.SendMessageW(host, 0x202, keys, point)
             wait(lambda: not u.IsWindowVisible(host), "click hides flyout")
 
         click()

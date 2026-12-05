@@ -108,6 +108,8 @@ def scenario(exe, home):
         u.SendMessageW(h, WM_KEYDOWN, 8, 0)
         u.SendMessageW(h, WM_KEYDOWN, 27, 0)
         assert not u.IsWindowVisible(h)
+        # Reopen and draw after the hidden panel releases its graphics objects and DLLs.
+        time.sleep(3.5)
         dev_rect = toggle("dev")
         if len(sys.argv) > 2:
             folder = home / "drop sample"
@@ -115,7 +117,7 @@ def scenario(exe, home):
             scale = u.GetDpiForWindow(h) / 96
             x, y = dev_rect.left + round(160 * scale), dev_rect.top + round(88 * scale)
             subprocess.run(
-                [sys.argv[2], str(folder), str(x), str(y)],
+                [sys.argv[2], str(folder), str(x), str(y), str(h)],
                 check=True,
                 timeout=5,
                 creationflags=subprocess.CREATE_NO_WINDOW,

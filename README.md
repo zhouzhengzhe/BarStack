@@ -52,6 +52,7 @@ python tests/desktop.py target/release/BarStack.exe
 python tests/windows.py target/release/BarStack.exe
 python tests/icons.py target/release/BarStack.exe
 python tests/paging.py target/release/BarStack.exe
+python tests/performance.py target/release/BarStack.exe
 ```
 
 桌面测试在已登录的 Windows 会话中运行。请依次运行并暂时让出鼠标和焦点。它们验证快捷方式身份、ICO 帧和像素、进程通信、网格合并、分页及 Shift 拖出保护。双屏不同缩放和游戏独占全屏仍需对应硬件实测。
@@ -62,9 +63,11 @@ python tests/paging.py target/release/BarStack.exe
 cl /nologo /EHsc /utf-8 /Fo:target\drop_probe.obj /Fe:target\drop_probe.exe tests\drop_probe.cpp user32.lib ole32.lib shell32.lib uuid.lib
 python tests\desktop.py target\release\BarStack.exe target\drop_probe.exe
 cl /nologo /c /std:c++17 /EHsc /utf-8 /Fo:target\monitor_impl.obj native\monitor.cpp
-cl /nologo /std:c++17 /EHsc /utf-8 /Fo:target\monitor_test.obj /Fe:target\monitor_test.exe tests\monitor.cpp target\monitor_impl.obj user32.lib shell32.lib dwmapi.lib
+cl /nologo /std:c++17 /EHsc /utf-8 /Fo:target\monitor_test.obj /Fe:target\monitor_test.exe tests\monitor.cpp target\monitor_impl.obj user32.lib shell32.lib dwmapi.lib d3d11.lib
 target\monitor_test.exe
 ```
+
+性能脚本记录首次和连续打开的耗时，以及收起后 4 秒、24 秒的总工作集、私有工作集和私有提交量。需要验证 DXGI 独占全屏时，运行 `target\monitor_test.exe --exclusive`。该测试会短暂占用主屏，再恢复窗口模式。
 
 ## 工程结构
 
