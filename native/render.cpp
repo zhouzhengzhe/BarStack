@@ -18,11 +18,21 @@ static ComPtr<IWICImagingFactory> wic;
 static ComPtr<IDWriteFactory> dw;
 static ComPtr<ID2D1DeviceContext> dc;
 static ComPtr<IDXGISwapChain1> swapchain;
+static ComPtr<ID2D1Bitmap1> frameTarget;
 static ComPtr<IDCompositionDevice> comp;
 static ComPtr<IDCompositionTarget> ct;
 static ComPtr<IDCompositionVisual> visual;
 static ComPtr<IDCompositionEffectGroup> opacity;
-static std::map<Str, ComPtr<ID2D1Bitmap>> images;
+static constexpr unsigned appSize = 40;
+using ImageKey = std::pair<Str, UINT>;
+static std::map<ImageKey, ComPtr<ID2D1Bitmap>> images;
+struct IconPixels {
+  std::vector<BYTE> data;
+  UINT width, height;
+  ULONGLONG created;
+};
+static std::map<ImageKey, IconPixels> thumbnails;
+static size_t thumbnailBytes = 0;
 static ComPtr<IDWriteTextFormat> normal, captionFont;
 static bool imaging() {
   if (!factory && FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())))
@@ -62,6 +72,7 @@ void reset_renderer() {
   images.clear();
   if (dc)
     dc->SetTarget(nullptr);
+  frameTarget.Reset();
   if (dc) {
     ComPtr<ID2D1Device> device;
     dc->GetDevice(&device);
@@ -101,7 +112,42 @@ static ComPtr<ID3D11Device> create_gpu() {
   return d3;
 }
 static ComPtr<IWICBitmapSource> image_source(const Str &path, bool file);
-static ComPtr<ID2D1Bitmap> upload(ID2D1RenderTarget *target, IWICBitmapSource *src);
+static UINT physical_size(float dips) { return std::clamp<UINT>(lround(dips * ui.scale), 1, 256); }
+static const IconPixels *thumbnail(const ImageKey &key, bool file) {
+  auto found = thumbnails.find(key);
+  auto now = GetTickCount64();
+  if (found != thumbnails.end()) {
+    if (now - found->second.created < 60000)
+      return &found->second;
+    thumbnailBytes -= found->second.data.size();
+    thumbnails.erase(found);
+  }
+  auto src = image_source(key.first, file);
+  UINT w = 0, h = 0;
+  ComPtr<IWICFormatConverter> cv;
+  if (!src || FAILED(src->GetSize(&w, &h)) || !w || !h ||
+      FAILED(wic->CreateFormatConverter(&cv)) ||
+      FAILED(cv->Initialize(src.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+                            nullptr, 0, WICBitmapPaletteTypeCustom)))
+    return nullptr;
+  double scale = double(key.second) / std::max(w, h);
+  UINT width = std::max(1L, lround(w * scale)), height = std::max(1L, lround(h * scale));
+  ComPtr<IWICBitmapScaler> scaler;
+  if (FAILED(wic->CreateBitmapScaler(&scaler)) ||
+      FAILED(scaler->Initialize(cv.Get(), width, height, WICBitmapInterpolationModeFant)))
+    return nullptr;
+  IconPixels pixels{{}, width, height, now};
+  pixels.data.resize(width * height * 4);
+  if (FAILED(scaler->CopyPixels(nullptr, width * 4, UINT(pixels.data.size()), pixels.data.data())))
+    return nullptr;
+  // Only retain small, display-sized pixels when the hidden window releases its graphics device.
+  if (thumbnailBytes + pixels.data.size() > 1024 * 1024) {
+    thumbnails.clear();
+    thumbnailBytes = 0;
+  }
+  thumbnailBytes += pixels.data.size();
+  return &thumbnails.emplace(key, std::move(pixels)).first->second;
+}
 static bool device() {
   if (dc && swapchain)
     return true;
@@ -109,17 +155,16 @@ static bool device() {
     return false;
   // The driver needs no HWND. Keep Shell extensions and WIC objects on their original STA.
   auto gpu = std::async(create_gpu);
-  std::map<Str, ComPtr<IWICBitmapSource>> sources;
-  auto load = [&](const Str &path) {
-    if (!path.empty() && !sources.count(path))
-      sources.emplace(path, image_source(path, false));
+  auto load = [&](const Str &path, UINT size) {
+    if (!path.empty())
+      thumbnail({path, physical_size(size)}, false);
   };
   for (const auto &cell : ui.cells) {
     if (get(L"kind", cell.index) == L"subgroup") {
       for (int child = 0; child < 4; ++child)
-        load(get(L"target", cell.index, child));
+        load(get(L"target", cell.index, child), 14);
     } else
-      load(get(L"target", cell.index));
+      load(get(L"target", cell.index), appSize);
   }
   if (!text_formats())
     return false;
@@ -152,8 +197,6 @@ static bool device() {
     reset_renderer();
     return false;
   }
-  for (auto &[path, source] : sources)
-    images.emplace(path, upload(dc.Get(), source.Get()));
   return true;
 }
 void resize_renderer() {
@@ -166,6 +209,7 @@ void resize_renderer() {
       desc.Height == (UINT)r.bottom)
     return;
   dc->SetTarget(nullptr);
+  frameTarget.Reset();
   if (r.right && r.bottom &&
       FAILED(swapchain->ResizeBuffers(0, r.right, r.bottom, DXGI_FORMAT_UNKNOWN, 0)))
     reset_renderer();
@@ -229,14 +273,32 @@ static ComPtr<ID2D1Bitmap> bitmap(ID2D1RenderTarget *t, const Str &path, bool fi
 static void app_icon(Str target, Box b, bool file = false) {
   if (target.empty())
     return;
-  auto it = images.find(target);
-  if (it == images.end())
-    it = images.emplace(target, bitmap(dc.Get(), target, file)).first;
-  if (it->second)
+  ImageKey key{std::move(target), physical_size(b.w)};
+  auto it = images.find(key);
+  if (it == images.end()) {
+    ComPtr<ID2D1Bitmap> bmp;
+    if (const auto *icon = thumbnail(key, file)) {
+      auto props = BitmapProperties(PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+      dc->CreateBitmap(SizeU(icon->width, icon->height), icon->data.data(), icon->width * 4, props, &bmp);
+    }
+    it = images.emplace(std::move(key), std::move(bmp)).first;
+  }
+  if (it->second) {
+    b.x = std::round(b.x * ui.scale) / ui.scale;
+    b.y = std::round(b.y * ui.scale) / ui.scale;
     dc->DrawBitmap(it->second.Get(), rect(b));
+  }
 }
 void refresh_group_icon(int group) {
-  images.erase(group_icon(group));
+  auto path = group_icon(group);
+  for (auto i = images.lower_bound({path, 0}); i != images.end() && i->first.first == path;)
+    i = images.erase(i);
+  for (auto i = thumbnails.begin(); i != thumbnails.end();) {
+    if (i->first.first == path) {
+      thumbnailBytes -= i->second.data.size();
+      i = thumbnails.erase(i);
+    } else ++i;
+  }
   InvalidateRect(ui.hwnd, nullptr, FALSE);
 }
 void layout() {
@@ -268,14 +330,15 @@ void render() {
     reset_renderer();
     return;
   }
-  ComPtr<IDXGISurface> s;
-  ComPtr<ID2D1Bitmap1> b;
-  auto prop = BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                                PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-  if (FAILED(swapchain->GetBuffer(0, IID_PPV_ARGS(&s))) ||
-      FAILED(dc->CreateBitmapFromDxgiSurface(s.Get(), &prop, &b)))
-    return;
-  dc->SetTarget(b.Get());
+  if (!frameTarget) {
+    ComPtr<IDXGISurface> surface;
+    auto prop = BitmapProperties1(D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                                  PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+    if (FAILED(swapchain->GetBuffer(0, IID_PPV_ARGS(&surface))) ||
+        FAILED(dc->CreateBitmapFromDxgiSurface(surface.Get(), &prop, &frameTarget)))
+      return;
+    dc->SetTarget(frameTarget.Get());
+  }
   dc->SetDpi(ui.scale * 96, ui.scale * 96);
   dc->BeginDraw();
   dc->Clear(ColorF(0, 0.f));
@@ -365,7 +428,7 @@ void render() {
         app_icon(floating ? ui.dragChildren[k] : get(L"target", c.index, k),
                  {x + 2 + (k % 2) * 16.f, y + 2 + (k / 2) * 16.f, 14, 14});
     } else
-      app_icon(floating ? ui.dragTarget : get(L"target", c.index), {x, y, 34, 34});
+      app_icon(floating ? ui.dragTarget : get(L"target", c.index), {x - 3, y - 3, appSize, appSize});
     if (num(L"labels"))
       label(floating ? ui.dragName : get(L"name", c.index), {r.x + 3, y + 37, r.w - 6, 20}, fg);
     if (!floating && c.index < (int)ui.windows.size() && !ui.windows[c.index].empty()) {
@@ -390,7 +453,7 @@ void render() {
           {10, ui.height - 25, ui.width - 20, 19}, fg);
   dc->SetTransform(Matrix3x2F::Identity());
   auto hr = dc->EndDraw();
-  if (FAILED(hr) || FAILED(swapchain->Present(1, 0)))
+  if (FAILED(hr) || FAILED(swapchain->Present(IsWindowVisible(ui.hwnd) ? 1 : 0, 0)))
     reset_renderer();
   else
     comp->Commit();

@@ -186,14 +186,55 @@ extern "C" const wchar_t *bs_app_name(const wchar_t *id) {
   CoTaskMemFree(display);
   return name.c_str();
 }
+struct AppEntry {
+  std::unique_ptr<ITEMIDLIST, decltype(&CoTaskMemFree)> pidl{nullptr, CoTaskMemFree};
+  Str executablePath;
+  ULONGLONG loaded = 0;
+};
+static std::map<Str, AppEntry> appEntries;
+static const AppEntry *app_entry(const Str &target, IShellItem2 *known = nullptr) {
+  if (target.compare(0, 17, L"shell:AppsFolder\\") != 0)
+    return nullptr;
+  auto it = appEntries.find(target);
+  auto now = GetTickCount64();
+  if (it != appEntries.end() && now - it->second.loaded < 60000)
+    return &it->second;
+  ComPtr<IShellItem2> item = known;
+  if (!item && FAILED(SHCreateItemFromParsingName(target.c_str(), nullptr, IID_PPV_ARGS(&item))))
+    return nullptr;
+  AppEntry entry;
+  PIDLIST_ABSOLUTE id = nullptr;
+  if (FAILED(SHGetIDListFromObject(item.Get(), &id)))
+    return nullptr;
+  entry.pidl.reset(id);
+  entry.loaded = now;
+  PWSTR path = nullptr;
+  if (SUCCEEDED(item->GetString(PKEY_Link_TargetParsingPath, &path)) && path &&
+      !_wcsicmp(PathFindExtensionW(path), L".exe")) {
+    // A shortcut with arguments may identify a specific browser app or profile.
+    PWSTR args = nullptr;
+    item->GetString(PKEY_Link_Arguments, &args);
+    if (!args || !*args)
+      entry.executablePath = path;
+    CoTaskMemFree(args);
+  }
+  CoTaskMemFree(path);
+  if (appEntries.size() >= 64)
+    appEntries.clear();
+  return &appEntries.insert_or_assign(target, std::move(entry)).first->second;
+}
 HBITMAP shell_image(const Str &target, int size) {
+  ComPtr<IShellItem2> item;
   ComPtr<IShellItemImageFactory> f;
   HBITMAP bmp = nullptr;
   Str normalized = target;
   std::replace(normalized.begin(), normalized.end(), L'/', L'\\');
   if (!target.empty() &&
-      SUCCEEDED(SHCreateItemFromParsingName(normalized.c_str(), nullptr, IID_PPV_ARGS(&f))))
+      SUCCEEDED(SHCreateItemFromParsingName(normalized.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
+      SUCCEEDED(item.As(&f))) {
+    app_entry(normalized, item.Get());
     f->GetImage({size, size}, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &bmp);
+  }
   return bmp;
 }
 static Str resolved(const Str &target) {
@@ -218,16 +259,43 @@ static Str resolved(const Str &target) {
 }
 struct Scan {
   std::vector<Str> keys;
+  std::vector<Str> desktopPaths;
   std::vector<std::vector<WindowInfo>> rows;
   std::map<DWORD, Str> paths;
   ComPtr<IVirtualDesktopManager> desktops;
 };
+// QueryFullProcessImageName returns the real executable even when a shortcut goes through a junction.
+static Str window_key(Str path) {
+  if (_wcsicmp(PathFindExtensionW(path.c_str()), L".exe") || PathIsRelativeW(path.c_str()))
+    return path;
+  static std::map<Str, std::pair<ULONGLONG, Str>> paths;
+  const auto now = GetTickCount64();
+  const auto found = paths.find(path);
+  if (found != paths.end() && now - found->second.first < 60000)
+    return found->second.second;
+  std::error_code error;
+  Str actual = fs::canonical(path, error).wstring();
+  if (error)
+    actual = path;
+  else if (actual.rfind(L"\\\\?\\UNC\\", 0) == 0)
+    actual = L"\\\\" + actual.substr(8);
+  else if (actual.rfind(L"\\\\?\\", 0) == 0)
+    actual.erase(0, 4);
+  if (paths.size() >= 128)
+    paths.clear();
+  paths.insert_or_assign(path, std::make_pair(now, actual));
+  return actual;
+}
 std::vector<std::vector<WindowInfo>> scan_windows() {
   Scan s;
   int n = num(L"count");
   s.rows.resize(n);
-  for (int i = 0; i < n; i++)
-    s.keys.push_back(resolved(get(L"target", i)));
+  for (int i = 0; i < n; i++) {
+    auto key = resolved(get(L"target", i));
+    auto app = app_entry(key);
+    s.desktopPaths.push_back(app ? window_key(app->executablePath) : Str{});
+    s.keys.push_back(window_key(std::move(key)));
+  }
   EnumWindows(
       [](HWND h, LPARAM param) -> BOOL {
         auto &s = *reinterpret_cast<Scan *>(param);
@@ -280,7 +348,9 @@ std::vector<std::vector<WindowInfo>> scan_windows() {
         }
         for (size_t i = 0; i < s.keys.size(); ++i)
           if (!s.keys[i].empty() && (!_wcsicmp(s.keys[i].c_str(), s.paths[pid].c_str()) ||
-                                     !_wcsicmp(s.keys[i].c_str(), aumid.c_str())))
+                                     !_wcsicmp(s.keys[i].c_str(), aumid.c_str()) ||
+                                     (aumid.empty() && !s.desktopPaths[i].empty() &&
+                                      !_wcsicmp(s.desktopPaths[i].c_str(), s.paths[pid].c_str()))))
             s.rows[i].push_back({h, title});
         return TRUE;
       },
@@ -315,13 +385,32 @@ bool activate(int index, int mode, HWND selected) {
   if (selected) {
     if (IsIconic(selected))
       ShowWindowAsync(selected, SW_RESTORE);
-    if (SetForegroundWindow(selected) || GetForegroundWindow() == selected)
-      return true;
-    SwitchToThisWindow(selected, TRUE);
-    return GetForegroundWindow() == selected;
+    if (!SetForegroundWindow(selected) && GetForegroundWindow() != selected) {
+      SwitchToThisWindow(selected, TRUE);
+      if (GetForegroundWindow() != selected) {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return false;
+      }
+    }
+    hide();
+    return true;
   }
   auto args = get(L"args", index), cwd = get(L"cwd", index);
-  return reinterpret_cast<INT_PTR>(ShellExecuteW(
-             ui.hwnd, mode == 2 || get(L"admin", index) == L"1" ? L"runas" : L"open", target.c_str(),
-             args.c_str(), cwd.empty() ? nullptr : cwd.c_str(), SW_SHOWNORMAL)) > 32;
+  const bool elevate = mode == 2 || get(L"admin", index) == L"1";
+  // Commit the click on screen before Windows resolves the verb and starts the target.
+  hide();
+  SHELLEXECUTEINFOW exec{sizeof(exec)};
+  exec.hwnd = ui.hwnd;
+  exec.lpVerb = elevate ? L"runas" : L"open";
+  exec.lpFile = target.c_str();
+  exec.lpParameters = args.c_str();
+  exec.lpDirectory = cwd.empty() ? nullptr : cwd.c_str();
+  exec.nShow = SW_SHOWNORMAL;
+  exec.fMask = SEE_MASK_FLAG_NO_UI;
+  if (auto app = app_entry(target)) {
+    exec.fMask |= SEE_MASK_IDLIST | SEE_MASK_ASYNCOK;
+    exec.lpIDList = app->pidl.get();
+    exec.lpFile = nullptr;
+  }
+  return ShellExecuteExW(&exec) != FALSE;
 }

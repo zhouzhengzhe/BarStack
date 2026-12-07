@@ -270,9 +270,7 @@ static void select_item(int i, int mode = 0, HWND h = nullptr) {
     edit(L"enter", i);
     ui.page = 0;
     refresh();
-  } else if (activate(i, mode, h))
-    hide();
-  else
+  } else if (!activate(i, mode, h) && GetLastError() != ERROR_CANCELLED)
     error(L"Windows 未能打开或激活此项目。");
 }
 static void sync_group_icon(int group) {
