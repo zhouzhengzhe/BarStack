@@ -25,11 +25,16 @@ static ComPtr<IDCompositionVisual> visual;
 static ComPtr<IDCompositionEffectGroup> opacity;
 static constexpr unsigned appSize = 40;
 using ImageKey = std::pair<Str, UINT>;
-static std::map<ImageKey, ComPtr<ID2D1Bitmap>> images;
+struct DisplayIcon {
+  ComPtr<ID2D1Bitmap> bitmap;
+  ULONGLONG expires = 0;
+};
+static std::map<ImageKey, DisplayIcon> images;
+static ULONGLONG nextIconRefresh = ULLONG_MAX;
 struct IconPixels {
   std::vector<BYTE> data;
   UINT width, height;
-  ULONGLONG created;
+  ULONGLONG expires;
 };
 static std::map<ImageKey, IconPixels> thumbnails;
 static size_t thumbnailBytes = 0;
@@ -70,6 +75,7 @@ void reset_renderer() {
     comp->WaitForCommitCompletion();
   }
   images.clear();
+  nextIconRefresh = ULLONG_MAX;
   if (dc)
     dc->SetTarget(nullptr);
   frameTarget.Reset();
@@ -111,18 +117,19 @@ static ComPtr<ID3D11Device> create_gpu() {
                       nullptr, 0, D3D11_SDK_VERSION, &d3, nullptr, nullptr);
   return d3;
 }
-static ComPtr<IWICBitmapSource> image_source(const Str &path, bool file);
+static ComPtr<IWICBitmapSource> image_source(const Str &path, bool file, bool &retry);
 static UINT physical_size(float dips) { return std::clamp<UINT>(lround(dips * ui.scale), 1, 256); }
 static const IconPixels *thumbnail(const ImageKey &key, bool file) {
   auto found = thumbnails.find(key);
   auto now = GetTickCount64();
   if (found != thumbnails.end()) {
-    if (now - found->second.created < 60000)
+    if (now < found->second.expires)
       return &found->second;
     thumbnailBytes -= found->second.data.size();
     thumbnails.erase(found);
   }
-  auto src = image_source(key.first, file);
+  bool retry = false;
+  auto src = image_source(key.first, file, retry);
   UINT w = 0, h = 0;
   ComPtr<IWICFormatConverter> cv;
   if (!src || FAILED(src->GetSize(&w, &h)) || !w || !h ||
@@ -136,7 +143,7 @@ static const IconPixels *thumbnail(const ImageKey &key, bool file) {
   if (FAILED(wic->CreateBitmapScaler(&scaler)) ||
       FAILED(scaler->Initialize(cv.Get(), width, height, WICBitmapInterpolationModeFant)))
     return nullptr;
-  IconPixels pixels{{}, width, height, now};
+  IconPixels pixels{{}, width, height, now + (retry ? 5000 : 60000)};
   pixels.data.resize(width * height * 4);
   if (FAILED(scaler->CopyPixels(nullptr, width * 4, UINT(pixels.data.size()), pixels.data.data())))
     return nullptr;
@@ -227,8 +234,75 @@ static void label(Str s, Box r, unsigned rgb, bool centered = true, bool strong 
   if (SUCCEEDED(dc->CreateSolidColorBrush(ColorF(rgb), &b)))
     dc->DrawTextW(s.c_str(), (UINT)s.size(), fmt.Get(), rect(r), b.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
-static ComPtr<IWICBitmapSource> image_source(const Str &path, bool file) {
+static std::vector<BYTE> png_bytes(IWICBitmapSource *source) {
+  ComPtr<IStream> stream;
+  ComPtr<IWICBitmapEncoder> encoder;
+  ComPtr<IWICBitmapFrameEncode> frame;
+  if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) ||
+      FAILED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) ||
+      FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) ||
+      FAILED(encoder->CreateNewFrame(&frame, nullptr)) || FAILED(frame->Initialize(nullptr)) ||
+      FAILED(frame->WriteSource(source, nullptr)) || FAILED(frame->Commit()) || FAILED(encoder->Commit()))
+    return {};
+  STATSTG stat{};
+  if (FAILED(stream->Stat(&stat, STATFLAG_NONAME)) || stat.cbSize.QuadPart > 1024 * 1024 ||
+      FAILED(stream->Seek({}, STREAM_SEEK_SET, nullptr)))
+    return {};
+  std::vector<BYTE> data(stat.cbSize.LowPart);
+  ULONG read = 0;
+  if (FAILED(stream->Read(data.data(), stat.cbSize.LowPart, &read)) || read != data.size())
+    return {};
+  return data;
+}
+static void save_verified_icon(const Str &file, IWICBitmapSource *source) {
+  namespace fs = std::filesystem;
+  auto data = png_bytes(source);
+  if (data.empty())
+    return;
+  std::error_code ec;
+  fs::path path(file);
+  if (fs::file_size(path, ec) == data.size()) {
+    std::ifstream input(path, std::ios::binary);
+    std::vector<BYTE> previous(data.size());
+    if (input.read(reinterpret_cast<char *>(previous.data()), previous.size()) && previous == data)
+      return;
+  }
+  fs::create_directories(path.parent_path(), ec);
+  if (ec)
+    return;
+  const Str temp = file + L"." + std::to_wstring(GetCurrentProcessId()) + L".tmp";
+  std::ofstream out(fs::path(temp), std::ios::binary);
+  out.write(reinterpret_cast<const char *>(data.data()), data.size());
+  out.close();
+  if (!out.good() || !MoveFileExW(temp.c_str(), file.c_str(),
+                                  MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    DeleteFileW(temp.c_str());
+}
+// Force decoding before accepting an icon, including cache entries truncated after their PNG header.
+static ComPtr<IWICBitmap> verified_pixels(IWICBitmapSource *source) {
+  UINT w = 0, h = 0;
+  ComPtr<IWICFormatConverter> cv;
+  if (!source || FAILED(source->GetSize(&w, &h)) || !w || !h || w > 256 || h > 256 ||
+      FAILED(wic->CreateFormatConverter(&cv)) ||
+      FAILED(cv->Initialize(source, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+                            nullptr, 0, WICBitmapPaletteTypeCustom)))
+    return {};
+  std::vector<BYTE> pixels(w * h * 4);
+  if (FAILED(cv->CopyPixels(nullptr, w * 4, UINT(pixels.size()), pixels.data())))
+    return {};
+  for (size_t i = 3; i < pixels.size(); i += 4)
+    if (pixels[i]) {
+      ComPtr<IWICBitmap> bitmap;
+      wic->CreateBitmapFromMemory(w, h, GUID_WICPixelFormat32bppPBGRA, w * 4,
+                                  UINT(pixels.size()), pixels.data(), &bitmap);
+      return bitmap;
+    }
+  return {};
+}
+static ComPtr<IWICBitmapSource> image_source(const Str &path, bool file, bool &retry) {
   ComPtr<IWICBitmapSource> src;
+  if (path.empty())
+    return src;
   if (file) {
     ComPtr<IWICBitmapDecoder> dec;
     UINT count = 0, best = 0;
@@ -248,6 +322,33 @@ static ComPtr<IWICBitmapSource> image_source(const Str &path, bool file) {
       }
     }
   } else {
+    bool desktop = false;
+    HICON icon = resource_icon(path, 256, desktop);
+    if (icon) {
+      ComPtr<IWICBitmap> bitmap;
+      wic->CreateBitmapFromHICON(icon, &bitmap);
+      DestroyIcon(icon);
+      if (auto verified = verified_pixels(bitmap.Get())) {
+        save_verified_icon(icon_backup_path(path), verified.Get());
+        return verified;
+      }
+    }
+    // Only resource-derived images enter this store. A Shell placeholder can never replace one.
+    auto backup = icon_backup_path(path);
+    if (GetFileAttributesW(backup.c_str()) != INVALID_FILE_ATTRIBUTES) {
+      ComPtr<IWICBitmapDecoder> decoder;
+      ComPtr<IWICBitmapFrameDecode> frame;
+      if (SUCCEEDED(wic->CreateDecoderFromFilename(backup.c_str(), nullptr, GENERIC_READ,
+                                                   WICDecodeMetadataCacheOnLoad, &decoder)) &&
+          SUCCEEDED(decoder->GetFrame(0, &frame))) {
+        if (auto verified = verified_pixels(frame.Get())) {
+          retry = true;
+          return verified;
+        }
+      }
+    }
+    if (desktop)
+      return {};
     auto h = shell_image(path, 256);
     if (h) {
       ComPtr<IWICBitmap> bits;
@@ -268,25 +369,41 @@ static ComPtr<ID2D1Bitmap> upload(ID2D1RenderTarget *t, IWICBitmapSource *src) {
   return out;
 }
 static ComPtr<ID2D1Bitmap> bitmap(ID2D1RenderTarget *t, const Str &path, bool file = false) {
-  return upload(t, image_source(path, file).Get());
+  bool retry = false;
+  return upload(t, image_source(path, file, retry).Get());
 }
-static void app_icon(Str target, Box b, bool file = false) {
+void refresh_due_icons(ULONGLONG now) {
+  if (now >= nextIconRefresh) {
+    nextIconRefresh = ULLONG_MAX;
+    InvalidateRect(ui.hwnd, nullptr, FALSE);
+  }
+}
+static void app_icon(Str target, Box b, bool file = false, const Str &name = {}) {
   if (target.empty())
     return;
   ImageKey key{std::move(target), physical_size(b.w)};
-  auto it = images.find(key);
-  if (it == images.end()) {
-    ComPtr<ID2D1Bitmap> bmp;
+  auto now = GetTickCount64();
+  auto &image = images[key];
+  if (now >= image.expires) {
+    image.expires = now + 5000;
     if (const auto *icon = thumbnail(key, file)) {
+      ComPtr<ID2D1Bitmap> bmp;
       auto props = BitmapProperties(PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
-      dc->CreateBitmap(SizeU(icon->width, icon->height), icon->data.data(), icon->width * 4, props, &bmp);
+      if (SUCCEEDED(dc->CreateBitmap(SizeU(icon->width, icon->height), icon->data.data(),
+                                     icon->width * 4, props, &bmp))) {
+        image.bitmap = bmp;
+        image.expires = icon->expires;
+      }
     }
-    it = images.emplace(std::move(key), std::move(bmp)).first;
   }
-  if (it->second) {
+  nextIconRefresh = std::min(nextIconRefresh, image.expires);
+  if (image.bitmap) {
     b.x = std::round(b.x * ui.scale) / ui.scale;
     b.y = std::round(b.y * ui.scale) / ui.scale;
-    dc->DrawBitmap(it->second.Get(), rect(b));
+    dc->DrawBitmap(image.bitmap.Get(), rect(b));
+  } else if (!name.empty()) {
+    fill(dc.Get(), b, 7, ui.dark ? 0x444952 : 0xd9dce1);
+    label(name.substr(0, 1), b, ui.dark ? 0xffffff : 0x283544, true, true);
   }
 }
 void refresh_group_icon(int group) {
@@ -422,15 +539,17 @@ void render() {
     if (!floating && (c.index == ui.hover || c.index == ui.over))
       fill(dc.Get(), r, 11, accent, c.index == ui.over ? .25f : .12f);
     float x = r.x + (r.w - 34) / 2, y = r.y + (num(L"labels") ? 7 : 16);
+    const auto name = floating ? ui.dragName : get(L"name", c.index);
     if (group) {
       fill(dc.Get(), {x - 2, y - 2, 38, 38}, 9, accent, .17f);
       for (int k = 0; k < 4; k++)
         app_icon(floating ? ui.dragChildren[k] : get(L"target", c.index, k),
                  {x + 2 + (k % 2) * 16.f, y + 2 + (k / 2) * 16.f, 14, 14});
     } else
-      app_icon(floating ? ui.dragTarget : get(L"target", c.index), {x - 3, y - 3, appSize, appSize});
+      app_icon(floating ? ui.dragTarget : get(L"target", c.index), {x - 3, y - 3, appSize, appSize},
+               false, name);
     if (num(L"labels"))
-      label(floating ? ui.dragName : get(L"name", c.index), {r.x + 3, y + 37, r.w - 6, 20}, fg);
+      label(name, {r.x + 3, y + 37, r.w - 6, 20}, fg);
     if (!floating && c.index < (int)ui.windows.size() && !ui.windows[c.index].empty()) {
       auto &v = ui.windows[c.index];
       bool active = v.size() > 1 || v[0].hwnd == ui.previous;
@@ -540,25 +659,11 @@ bool write_icon(const Str &path) {
   int sizes[] = {256, 64, 48, 32, 24, 16};
   for (int size : sizes) {
     ComPtr<IWICBitmapScaler> scale;
-    ComPtr<IStream> stream;
-    ComPtr<IWICBitmapEncoder> enc;
-    ComPtr<IWICBitmapFrameEncode> frame;
     if (FAILED(wic->CreateBitmapScaler(&scale)) ||
-        FAILED(scale->Initialize(canvas.Get(), size, size, WICBitmapInterpolationModeHighQualityCubic)) ||
-        FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream)) ||
-        FAILED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc)) ||
-        FAILED(enc->Initialize(stream.Get(), WICBitmapEncoderNoCache)) ||
-        FAILED(enc->CreateNewFrame(&frame, nullptr)) || FAILED(frame->Initialize(nullptr)) ||
-        FAILED(frame->SetSize(size, size)) || FAILED(frame->WriteSource(scale.Get(), nullptr)) ||
-        FAILED(frame->Commit()) || FAILED(enc->Commit()))
+        FAILED(scale->Initialize(canvas.Get(), size, size, WICBitmapInterpolationModeHighQualityCubic)))
       return false;
-    STATSTG stat{};
-    stream->Stat(&stat, STATFLAG_NONAME);
-    stream->Seek({}, STREAM_SEEK_SET, nullptr);
-    frames.emplace_back(stat.cbSize.LowPart);
-    ULONG read{};
-    if (FAILED(stream->Read(frames.back().data(), stat.cbSize.LowPart, &read)) ||
-        read != stat.cbSize.LowPart)
+    frames.push_back(png_bytes(scale.Get()));
+    if (frames.back().empty())
       return false;
   }
   Str tmp = path + L".tmp";

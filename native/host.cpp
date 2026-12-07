@@ -624,6 +624,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (w == TICK && !menuOpen) {
       GetCursorPos(&p);
       auto now = GetTickCount64();
+      refresh_due_icons(now);
       if (ui.dragging)
         drag_position(ui.last, false);
       else if (hot(p)) {

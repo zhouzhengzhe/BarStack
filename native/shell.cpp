@@ -237,6 +237,51 @@ HBITMAP shell_image(const Str &target, int size) {
   }
   return bmp;
 }
+Str icon_backup_path(const Str &target) {
+  return (fs::path(get(L"dir")) / L"IconCache" / (identity_hash(target) + L".png")).wstring();
+}
+static HICON extract_resource(const Str &file, int index, int size) {
+  if (file.empty())
+    return nullptr;
+  DWORD length = ExpandEnvironmentStringsW(file.c_str(), nullptr, 0);
+  if (!length || length > 32768)
+    return nullptr;
+  Str path(length, L'\0');
+  if (!ExpandEnvironmentStringsW(file.c_str(), path.data(), length))
+    return nullptr;
+  HICON icon = nullptr;
+  if (SHDefExtractIconW(path.c_str(), index, 0, &icon, nullptr, MAKELONG(size, 0)) != S_OK) {
+    if (icon)
+      DestroyIcon(icon);
+    return nullptr;
+  }
+  return icon;
+}
+HICON resource_icon(const Str &target, int size, bool &desktop) {
+  auto ext = PathFindExtensionW(target.c_str());
+  desktop = !_wcsicmp(ext, L".exe") || !_wcsicmp(ext, L".lnk");
+  if (!_wcsicmp(ext, L".lnk")) {
+    ComPtr<IShellLinkW> link;
+    ComPtr<IPersistFile> file;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) ||
+        FAILED(link.As(&file)) || FAILED(file->Load(target.c_str(), STGM_READ)))
+      return nullptr;
+    wchar_t path[32768]{};
+    int index = 0;
+    if (SUCCEEDED(link->GetIconLocation(path, ARRAYSIZE(path), &index)) && *path)
+      return extract_resource(path, index, size);
+    if (SUCCEEDED(link->GetPath(path, ARRAYSIZE(path), nullptr, SLGP_RAWPATH)) && *path &&
+        !_wcsicmp(PathFindExtensionW(path), L".exe"))
+      return extract_resource(path, 0, size);
+    desktop = false; // Namespace and folder shortcuts use their Shell icon provider.
+  } else if (desktop) {
+    return extract_resource(target, 0, size);
+  } else if (auto app = app_entry(target); app && !app->executablePath.empty()) {
+    desktop = true;
+    return extract_resource(app->executablePath, 0, size);
+  }
+  return nullptr;
+}
 static Str resolved(const Str &target) {
   if (_wcsicmp(PathFindExtensionW(target.c_str()), L".lnk") != 0)
     return target;
