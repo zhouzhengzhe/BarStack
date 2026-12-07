@@ -282,6 +282,11 @@ static void flush_icons() {
     error(L"分组图标或快捷方式写入失败，请检查图像和配置目录。");
 }
 
+static void pin_guide(int group) {
+  Str message = L"按 Windows 键，搜索“" + get(L"group-name", group) +
+                L"”。\n在对应的应用上点右键，选择“固定到任务栏”。";
+  MessageBoxW(ui.hwnd, message.c_str(), L"固定分组到任务栏", MB_OK | MB_ICONINFORMATION);
+}
 static void menu(POINT p, bool manager, int item = -1) {
   if (pendingGroup >= 0)
     flush_icons();
@@ -296,10 +301,18 @@ static void menu(POINT p, bool manager, int item = -1) {
   HMENU m = CreatePopupMenu();
   auto add = [&](UINT id, const Str &label) { AppendMenuW(m, MF_STRING, id, label.c_str()); };
   auto sep = [&] { AppendMenuW(m, MF_SEPARATOR, 0, nullptr); };
+  const int groupCount = manager ? num(L"groups") : 0;
   if (manager) {
-    for (int i = 0; i < num(L"groups"); ++i)
-      add(1000 + i, get(L"group-name", i));
+    HMENU pin = CreatePopupMenu();
+    for (int i = 0; i < groupCount; ++i) {
+      Str name = get(L"group-name", i);
+      for (size_t pos = 0; (pos = name.find(L'&', pos)) != Str::npos; pos += 2)
+        name.insert(pos, 1, L'&');
+      add(1000 + i, name);
+      AppendMenuW(pin, MF_STRING, 1000 + groupCount + i, name.c_str());
+    }
     sep();
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)pin, L"固定分组到任务栏");
     add(1, L"新建分组…");
     add(2, L"打开分组快捷方式目录");
     add(3, L"重新载入配置");
@@ -345,7 +358,9 @@ static void menu(POINT p, bool manager, int item = -1) {
     if (edit(L"appearance", 1, 0, get(L"preset-path", id - 30)))
       flush_icons();
   } else if (id >= 1000) {
-    if (manager)
+    if (manager && id >= 1000 + groupCount)
+      pin_guide(id - 1000 - groupCount);
+    else if (manager)
       show(id - 1000, click_anchor(p), true);
     else if (item >= 0 && id - 1000 < static_cast<int>(windowMenu.size()) &&
              IsWindow(windowMenu[id - 1000].hwnd))
@@ -424,7 +439,7 @@ static void menu(POINT p, bool manager, int item = -1) {
       break;
     }
     case 15:
-      reveal(shortcut(num(L"group")));
+      pin_guide(num(L"group"));
       break;
     case 24: {
       Str color = pick_tint(ui.hwnd, get(L"tint"));
