@@ -11,12 +11,9 @@
 #pragma comment(lib, "shcore.lib")
 State ui;
 static std::atomic<int> openDelay{200};
-static bool menuOpen = false, hoverSuppressed = false;
+static bool menuOpen = false, openedByClick = false;
 static bool releaseGraphicsPending = false;
 static Str pendingDropError;
-static POINT suppressAt{};
-static ULONGLONG anchorDismissed = 0;
-static int dismissedGroup = -1;
 static NOTIFYICONDATAW tray{};
 static UINT taskbarCreated;
 static HWINEVENTHOOK focusHook, objectHook;
@@ -75,6 +72,10 @@ void refresh() {
   InvalidateRect(ui.hwnd, nullptr, FALSE);
 }
 void hide() {
+  if (!IsWindowVisible(ui.hwnd))
+    return;
+  openedByClick = false;
+  suppress_button_hover(ui.anchor);
   ui.taskbarDrop = false;
   if (focusHook)
     UnhookWinEvent(focusHook);
@@ -91,8 +92,6 @@ void hide() {
     ReleaseCapture();
   ShowWindow(ui.hwnd, SW_HIDE);
   SetTimer(ui.hwnd, RELEASE_GRAPHICS, 3000, nullptr);
-  hoverSuppressed = true;
-  GetCursorPos(&suppressAt);
 }
 static RECT click_anchor(POINT p, const Str &group = {}) {
   RECT r{p.x - 20, p.y - 18, p.x + 20, p.y + 18};
@@ -114,11 +113,6 @@ static void flush_icons();
 static void show(int g, RECT anchor, bool clicked) {
   if (g < 0)
     return;
-  if (clicked && dismissedGroup == g && GetTickCount64() - anchorDismissed < 600) {
-    dismissedGroup = -1;
-    return;
-  }
-  dismissedGroup = -1;
   KillTimer(ui.hwnd, RELEASE_GRAPHICS);
   RECT before{};
   bool switching = IsWindowVisible(ui.hwnd);
@@ -127,8 +121,16 @@ static void show(int g, RECT anchor, bool clicked) {
   if (IsWindowVisible(ui.hwnd) && num(L"group") == g &&
       MonitorFromRect(&ui.anchor, MONITOR_DEFAULTTONEAREST) ==
           MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST)) {
-    if (clicked)
-      hide();
+    if (clicked) {
+      if (openedByClick) {
+        hide();
+      } else {
+        openedByClick = true;
+        ui.leaveSince = ui.closingAt = 0;
+        SetForegroundWindow(ui.hwnd);
+        InvalidateRect(ui.hwnd, nullptr, FALSE);
+      }
+    }
     return;
   }
   if (pendingGroup >= 0 && g != pendingGroup)
@@ -141,7 +143,7 @@ static void show(int g, RECT anchor, bool clicked) {
   ui.dragging = false;
   ui.anchor = anchor;
   ui.leaveSince = 0;
-  hoverSuppressed = false;
+  openedByClick = clicked;
   HMONITOR mon = MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST);
   MONITORINFO info{sizeof(info)};
   GetMonitorInfoW(mon, &info);
@@ -526,7 +528,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     std::unique_ptr<Hit> hit((Hit *)l);
     POINT cursor{};
     GetCursorPos(&cursor);
-    if (menuOpen || IsWindowVisible(h) || pendingGroup >= 0 || !PtInRect(&hit->rect, cursor))
+    if (menuOpen || IsWindowVisible(h) || pendingGroup >= 0 || !PtInRect(&hit->rect, cursor) ||
+        button_hover_suppressed(cursor))
       return 0;
     int g = group_index(hit->id);
     if (g < 0)
@@ -552,7 +555,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     GetCursorPos(&p);
     if (!PtInRect(&hit->rect, p) || menuOpen)
       return 0;
-    if (hoverSuppressed && p.x == suppressAt.x && p.y == suppressAt.y)
+    const bool dragHover = !hit->appId.empty() || (w && (GetAsyncKeyState(VK_LBUTTON) & 0x8000));
+    if (!dragHover && (openedByClick || button_hover_suppressed(p)))
       return 0;
     if (!num(L"guard") || !fullscreen(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST))) {
       show(group_index(hit->id), hit->rect, false);
@@ -636,14 +640,14 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         ui.leaveSince = 0;
       } else if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) {
         hide();
-      } else if ((ui.leaveSince ? now - ui.leaveSince : 0) >= (UINT)num(L"close")) {
+      } else if (!openedByClick && (ui.leaveSince ? now - ui.leaveSince : 0) >= (UINT)num(L"close")) {
         if (!ui.closingAt)
           ui.closingAt = now;
         if (now - ui.closingAt >= 90)
           hide();
         else
           InvalidateRect(h, nullptr, FALSE);
-      } else if (!ui.leaveSince)
+      } else if (!openedByClick && !ui.leaveSince)
         ui.leaveSince = now;
       if ((GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0)
         hide();
@@ -655,10 +659,13 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (LOWORD(w) == WA_INACTIVE && !menuOpen && !ui.dragging && IsWindowVisible(h)) {
       POINT mouse{};
       GetCursorPos(&mouse);
-      if (PtInRect(&ui.anchor, mouse)) {
-        anchorDismissed = GetTickCount64();
-        dismissedGroup = num(L"group");
-      }
+      // Explorer can take focus on mouse-down before the group shortcut delivers its click.
+      HWND next = l ? reinterpret_cast<HWND>(l) : GetForegroundWindow();
+      wchar_t cls[64]{};
+      GetClassNameW(GetAncestor(next, GA_ROOT), cls, ARRAYSIZE(cls));
+      if (PtInRect(&ui.anchor, mouse) &&
+          (wcsstr(cls, L"TrayWnd") || (GetAsyncKeyState(VK_LBUTTON) & 0x8000)))
+        return 0;
       hide();
     }
     return 0;

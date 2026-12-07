@@ -66,6 +66,8 @@ bool activate(int index, int mode, HWND selected = nullptr);
 bool fullscreen(HMONITOR mon);
 void watch(HWND hwnd);
 void refresh_taskbars();
+void suppress_button_hover(RECT button);
+bool button_hover_suppressed(POINT p);
 struct Hit {
   Str id;
   RECT rect;

@@ -11,6 +11,17 @@ struct Bar {
 static std::vector<Bar> bars;
 static unsigned generation = 0;
 static bool guardEnabled = true;
+static RECT suppressedButton{};
+void suppress_button_hover(RECT button) {
+  std::lock_guard<std::mutex> lock(watchLock);
+  POINT p{};
+  GetCursorPos(&p);
+  suppressedButton = PtInRect(&button, p) ? button : RECT{};
+}
+bool button_hover_suppressed(POINT p) {
+  std::lock_guard<std::mutex> lock(watchLock);
+  return PtInRect(&suppressedButton, p);
+}
 void refresh_taskbars() {
   std::vector<Bar> found;
   for (const wchar_t *cls : {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"}) {
@@ -115,10 +126,10 @@ bool group_button_bounds(POINT p, const Str &expected, RECT &bounds) {
   bounds = hit->rect;
   return true;
 }
-static void post_hit(HWND h, UINT msg, Hit hit, POINT p) {
+static void post_hit(HWND h, UINT msg, Hit hit, POINT p, bool dragging = false) {
   hit.point = p;
   auto owned = std::make_unique<Hit>(std::move(hit));
-  if (PostMessageW(h, msg, 0, reinterpret_cast<LPARAM>(owned.get())))
+  if (PostMessageW(h, msg, dragging, reinterpret_cast<LPARAM>(owned.get())))
     owned.release();
 }
 // Explorer can move the group button out from under the pointer during a native reorder.
@@ -224,6 +235,8 @@ void watch(HWND h) {
       bool guard;
       {
         std::lock_guard<std::mutex> lock(watchLock);
+        if (!PtInRect(&suppressedButton, p))
+          SetRectEmpty(&suppressedButton);
         guard = guardEnabled;
         if (generation != seenGeneration) {
           cache.clear();
@@ -295,7 +308,7 @@ void watch(HWND h) {
       if (dragging) {
         cache[bar] = button_snapshot(uia.Get(), bar);
         if (auto current = cached())
-          post_hit(h, WM_HIT, *current, p);
+          post_hit(h, WM_HIT, *current, p, true);
       } else {
         auto hit = group_at(uia.Get(), p);
         if (hit) {

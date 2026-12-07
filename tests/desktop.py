@@ -96,6 +96,13 @@ def scenario(exe, home):
             mouse(0x200, *hover, 1)
             mouse(0x202, *end)
 
+        panel = toggle("daily")
+        u.SetCursorPos(panel.right - 8, panel.top - 12)
+        time.sleep(read()["settings"]["hover_close_delay_ms"] / 1000 + 0.3)
+        assert u.IsWindowVisible(h), "a clicked group must stay open when the pointer leaves"
+        u.SetCursorPos(*anchor)
+        subprocess.run([exe, "--toggle", "daily"], env=env, check=True, timeout=4)
+        wait(lambda: not u.IsWindowVisible(h), "second click closes the group")
         toggle("daily")
         first = lambda: read()["groups"][0]["tabs"][0]["items"]
         original = [i["name"] for i in first()]
