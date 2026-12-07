@@ -29,7 +29,7 @@ struct WindowInfo {
   HWND hwnd;
   Str title;
 };
-constexpr float panelRadius = 20, gridTop = 43, tileHeight = 66, tileGap = 2;
+constexpr float gridTop = 43, tileHeight = 66, tileGap = 2;
 struct State {
   HWND hwnd{};
   RECT anchor{}, work{};

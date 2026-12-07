@@ -18,7 +18,7 @@ static ComPtr<IWICImagingFactory> wic;
 static ComPtr<IDWriteFactory> dw;
 static ComPtr<ID2D1DeviceContext> dc;
 static ComPtr<ID2D1LinearGradientBrush> glassWash;
-static ComPtr<ID2D1SolidColorBrush> glassRim;
+static ComPtr<ID2D1RadialGradientBrush> liftShadow;
 static ComPtr<IDXGISwapChain1> swapchain;
 static ComPtr<ID2D1Bitmap1> frameTarget;
 static ComPtr<IDCompositionDevice> comp;
@@ -83,7 +83,7 @@ void reset_renderer() {
     dc->SetTarget(nullptr);
   frameTarget.Reset();
   glassWash.Reset();
-  glassRim.Reset();
+  liftShadow.Reset();
   if (dc) {
     ComPtr<ID2D1Device> device;
     dc->GetDevice(&device);
@@ -264,11 +264,11 @@ void set_hovered_item(int index) {
   InvalidateRect(ui.hwnd, nullptr, FALSE);
 }
 static void paint_glass() {
-  // The DWM transient backdrop supplies the live blur. Only tint and rim are drawn here.
+  // The compositor supplies the live blur; this brush only tints the surface.
   int opacityByte = num(L"opacity");
   static int lastOpacity = -1;
   static bool lastDark = false;
-  if (!glassWash || !glassRim || lastOpacity != opacityByte || lastDark != ui.dark) {
+  if (!glassWash || lastOpacity != opacityByte || lastDark != ui.dark) {
     float tint = opacityByte / 255.f;
     D2D1_GRADIENT_STOP stops[] = {
         {0, ColorF(ui.dark ? 0x48575f : 0xffffff, tint + (1 - tint) * .34f)},
@@ -276,17 +276,29 @@ static void paint_glass() {
     ComPtr<ID2D1GradientStopCollection> colors;
     if (FAILED(dc->CreateGradientStopCollection(stops, 2, &colors)) ||
         FAILED(dc->CreateLinearGradientBrush(LinearGradientBrushProperties(Point2F(), Point2F(1, 1)),
-                                              colors.Get(), glassWash.ReleaseAndGetAddressOf())) ||
-        FAILED(dc->CreateSolidColorBrush(ColorF(0xffffff, ui.dark ? .22f : .68f),
-                                         glassRim.ReleaseAndGetAddressOf())))
+                                              colors.Get(), glassWash.ReleaseAndGetAddressOf())))
       return;
     lastOpacity = opacityByte;
     lastDark = ui.dark;
   }
   glassWash->SetEndPoint(Point2F(ui.width * .5f, ui.height));
-  auto shape = RoundedRect(RectF(.5f, .5f, ui.width - .5f, ui.height - .5f), panelRadius, panelRadius);
-  dc->FillRoundedRectangle(shape, glassWash.Get());
-  dc->DrawRoundedRectangle(shape, glassRim.Get(), 1.f);
+  // DWM clips both the acrylic and the surface wash to the same antialiased window edge.
+  dc->FillRectangle(RectF(0, 0, ui.width, ui.height), glassWash.Get());
+}
+static void paint_lift_shadow(float x, float y, float lift) {
+  if (!liftShadow) {
+    D2D1_GRADIENT_STOP stops[] = {{0, ColorF(0x15232e, .30f)}, {.5f, ColorF(0x15232e, .13f)},
+                                  {1, ColorF(0x15232e, 0.f)}};
+    ComPtr<ID2D1GradientStopCollection> colors;
+    if (FAILED(dc->CreateGradientStopCollection(stops, ARRAYSIZE(stops), &colors)) ||
+        FAILED(dc->CreateRadialGradientBrush(
+            RadialGradientBrushProperties(Point2F(), Point2F(), 23, 6), colors.Get(), &liftShadow)))
+      return;
+  }
+  auto center = Point2F(x, y);
+  liftShadow->SetCenter(center);
+  liftShadow->SetOpacity(lift);
+  dc->FillEllipse(Ellipse(center, 23, 6), liftShadow.Get());
 }
 static void label(Str s, Box r, unsigned rgb, bool centered = true, bool strong = false) {
   auto fmt = strong ? normal : captionFont;
@@ -615,7 +627,7 @@ void render() {
     if (!floating && c.index == ui.over)
       fill(dc.Get(), r, 11, accent, .25f);
     else if (lift > 0)
-      fill(dc.Get(), r, 11, 0xffffff, (ui.dark ? .12f : .55f) * lift);
+      paint_lift_shadow(r.x + r.w / 2, r.y + r.h / 2 + appSize / 2 + 2, lift);
     float motion = ui.animations ? lift : 0.f;
     float centerX = r.x + r.w / 2, centerY = r.y + r.h / 2 - 4.f * motion;
     D2D1_MATRIX_3X2_F previous;

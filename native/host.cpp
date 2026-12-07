@@ -652,21 +652,9 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     ui.taskbarDrop = false;
     InvalidateRect(h, nullptr, FALSE);
     return 0;
-  case WM_SIZE: {
-    // Clip the compositor's backdrop as well as the Direct2D rim to the same silhouette.
-    static SIZE previous{};
-    static int previousDiameter = 0;
-    int width = LOWORD(l), height = HIWORD(l), diameter = lround(2 * panelRadius * ui.scale);
-    if (width && height && (width != previous.cx || height != previous.cy || diameter != previousDiameter)) {
-      previous = {width, height};
-      previousDiameter = diameter;
-      HRGN clip = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
-      if (clip && !SetWindowRgn(h, clip, FALSE))
-        DeleteObject(clip);
-    }
+  case WM_SIZE:
     resize_renderer();
     return 0;
-  }
   case WM_SETTINGCHANGE:
     refresh_taskbars();
     if (ui.hwnd) {
