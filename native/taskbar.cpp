@@ -4,11 +4,7 @@
 #include <thread>
 #include <map>
 static std::mutex watchLock;
-struct Bar {
-  HWND hwnd;
-  RECT rect;
-};
-static std::vector<Bar> bars;
+static std::vector<HWND> bars;
 static unsigned generation = 0;
 static bool guardEnabled = true;
 static RECT suppressedButton{};
@@ -23,13 +19,11 @@ bool button_hover_suppressed(POINT p) {
   return PtInRect(&suppressedButton, p);
 }
 void refresh_taskbars() {
-  std::vector<Bar> found;
+  std::vector<HWND> found;
   for (const wchar_t *cls : {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"}) {
     HWND bar = nullptr;
     while ((bar = FindWindowExW(nullptr, bar, cls, nullptr))) {
-      RECT r{};
-      if (GetWindowRect(bar, &r))
-        found.push_back({bar, r});
+      found.push_back(bar);
     }
   }
   std::lock_guard<std::mutex> guard(watchLock);
@@ -225,7 +219,9 @@ void watch(HWND h) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     ComPtr<IUIAutomation> uia;
     POINT last{LONG_MIN, 0};
-    ULONGLONG since = 0;
+    ULONGLONG since = 0, retryAt = 0;
+    HWND hoverBar = nullptr;
+    RECT hoverButton{};
     bool sent = false;
     Str prepared;
     std::map<HWND, std::vector<Hit>> cache;
@@ -237,6 +233,8 @@ void watch(HWND h) {
       Sleep(drag.source.empty() ? 60 : 16);
       POINT p{};
       GetCursorPos(&p);
+      bool dragging = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+      HWND root = GetAncestor(WindowFromPoint(p), GA_ROOT);
       HWND bar = nullptr;
       bool guard;
       {
@@ -246,17 +244,26 @@ void watch(HWND h) {
         guard = guardEnabled;
         if (generation != seenGeneration) {
           cache.clear();
+          hoverBar = nullptr;
           drag.clear_target(h);
           drag = {};
           seenGeneration = generation;
         }
-        for (const auto &b : bars)
-          if (PtInRect(&b.rect, p)) {
-            bar = b.hwnd;
+        for (HWND handle : bars) {
+          RECT bounds{};
+          if (root == handle || (dragging && GetWindowRect(handle, &bounds) && PtInRect(&bounds, p))) {
+            bar = handle;
             break;
           }
+        }
       }
-      bool dragging = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+      // Explorer may already have replaced a taskbar before its broadcast reaches our window.
+      if (!bar && root) {
+        wchar_t cls[64]{};
+        GetClassNameW(root, cls, ARRAYSIZE(cls));
+        if (!wcscmp(cls, L"Shell_TrayWnd") || !wcscmp(cls, L"Shell_SecondaryTrayWnd"))
+          bar = root;
+      }
       bool pressed = dragging && !wasDown;
       wasDown = dragging;
       if (pressed && bar && !uia)
@@ -264,29 +271,30 @@ void watch(HWND h) {
       POINT before = previous;
       previous = p;
       if (drag.update(h, bar, uia.Get(), p, before, dragging, pressed)) {
-        sent = false;
-        prepared.clear();
+        hoverBar = nullptr;
         if (!dragging)
           cache.clear();
         continue;
       }
       if (!bar) {
-        sent = false;
-        last.x = LONG_MIN;
+        hoverBar = nullptr;
+        continue;
+      }
+      if (hoverBar != bar || ((last.x != p.x || last.y != p.y) && !PtInRect(&hoverButton, p))) {
+        if (hoverBar != bar)
+          cache.erase(bar); // Explorer can rearrange pinned buttons between visits.
+        hoverBar = bar;
+        SetRectEmpty(&hoverButton);
         prepared.clear();
-        continue;
-      }
-      if (last.x != p.x || last.y != p.y) {
-        last = p;
         since = GetTickCount64();
+        retryAt = 0;
         sent = false;
       }
-      if (sent)
-        continue;
-      if (!dragging && GetAncestor(WindowFromPoint(p), GA_ROOT) != bar)
+      last = p;
+      if (sent || GetTickCount64() < retryAt)
         continue;
       if (guard && fullscreen(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST))) {
-        sent = true;
+        retryAt = GetTickCount64() + 1000;
         continue;
       }
       if (!uia && FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
@@ -303,27 +311,44 @@ void watch(HWND h) {
       const Hit *candidate = cached();
       if (candidate && prepared != candidate->id) {
         prepared = candidate->id;
+        hoverButton = candidate->rect;
         post_hit(h, WM_PREPARE, *candidate, p);
       } else if (!candidate)
         prepared.clear();
       extern int hover_delay(bool);
       if (GetTickCount64() - since < (UINT)hover_delay(dragging))
         continue;
-      sent = true;
       // Explorer's drag image can own the point. Query buttons under the taskbar HWND instead.
       if (dragging) {
         cache[bar] = button_snapshot(uia.Get(), bar);
-        if (auto current = cached())
+        if (auto current = cached()) {
+          hoverButton = current->rect;
           post_hit(h, WM_HIT, *current, p, true);
+          sent = true;
+        }
       } else {
         auto hit = group_at(uia.Get(), p);
         if (hit) {
           if (!candidate || candidate->id != hit->id || !EqualRect(&candidate->rect, &hit->rect))
             cache[bar] = button_snapshot(uia.Get(), bar);
+          hoverButton = hit->rect;
           post_hit(h, WM_HIT, *hit, p);
-        } else if (candidate)
-          cache.erase(bar);
+          sent = true;
+        } else {
+          // Some taskbar elements have no matching ancestor at the pointer. Use fresh button bounds.
+          cache[bar] = button_snapshot(uia.Get(), bar);
+          if (auto current = cached()) {
+            hoverButton = current->rect;
+            post_hit(h, WM_HIT, *current, p);
+            sent = true;
+          } else {
+            SetRectEmpty(&hoverButton);
+            prepared.clear();
+          }
+        }
       }
+      if (!sent)
+        retryAt = GetTickCount64() + 1500;
     }
     uia.Reset();
     CoUninitialize();
