@@ -121,16 +121,8 @@ static void show(int g, RECT anchor, bool clicked) {
   if (IsWindowVisible(ui.hwnd) && num(L"group") == g &&
       MonitorFromRect(&ui.anchor, MONITOR_DEFAULTTONEAREST) ==
           MonitorFromRect(&anchor, MONITOR_DEFAULTTONEAREST)) {
-    if (clicked) {
-      if (openedByClick) {
-        hide();
-      } else {
-        openedByClick = true;
-        ui.leaveSince = ui.closingAt = 0;
-        SetForegroundWindow(ui.hwnd);
-        InvalidateRect(ui.hwnd, nullptr, FALSE);
-      }
-    }
+    if (clicked)
+      hide();
     return;
   }
   if (pendingGroup >= 0 && g != pendingGroup)
@@ -555,9 +547,11 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     GetCursorPos(&p);
     if (!PtInRect(&hit->rect, p) || menuOpen)
       return 0;
-    const bool dragHover = !hit->appId.empty() || (w && (GetAsyncKeyState(VK_LBUTTON) & 0x8000));
-    if (!dragHover && (openedByClick || button_hover_suppressed(p)))
-      return 0;
+    if (hit->appId.empty()) {
+      const bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+      if (button_hover_suppressed(p) || down != (w != 0) || (!down && openedByClick))
+        return 0;
+    }
     if (!num(L"guard") || !fullscreen(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST))) {
       show(group_index(hit->id), hit->rect, false);
       ui.taskbarDrop = !hit->appId.empty() && IsWindowVisible(h) &&

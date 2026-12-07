@@ -150,11 +150,17 @@ struct ButtonDrag {
   bool update(HWND h, HWND bar, IUIAutomation *uia, POINT p, POINT previous, bool down, bool pressed) {
     if (pressed && bar && uia && GetAncestor(WindowFromPoint(p), GA_ROOT) == bar) {
       auto snapshot = button_snapshot(uia, bar, true);
-      for (const auto &b : snapshot)
+      for (const auto &b : snapshot) {
+        if (!b.id.empty() && PtInRect(&b.rect, p)) {
+          // Let the shortcut handle this press, even if it lasts longer than the hover delay.
+          suppress_button_hover(b.rect);
+          break;
+        }
         if (!b.appId.empty() && PtInRect(&b.rect, p) && PtInRect(&b.rect, previous)) {
           source = b.appId;
           break;
         }
+      }
       if (!source.empty())
         buttons.emplace(bar, std::move(snapshot));
     }
