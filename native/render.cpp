@@ -226,14 +226,18 @@ static ComPtr<ID2D1Bitmap> upload(ID2D1RenderTarget *t, IWICBitmapSource *src) {
 static ComPtr<ID2D1Bitmap> bitmap(ID2D1RenderTarget *t, const Str &path, bool file = false) {
   return upload(t, image_source(path, file).Get());
 }
-static void app_icon(Str target, Box b) {
+static void app_icon(Str target, Box b, bool file = false) {
   if (target.empty())
     return;
   auto it = images.find(target);
   if (it == images.end())
-    it = images.emplace(target, bitmap(dc.Get(), target)).first;
+    it = images.emplace(target, bitmap(dc.Get(), target, file)).first;
   if (it->second)
     dc->DrawBitmap(it->second.Get(), rect(b));
+}
+void refresh_group_icon(int group) {
+  images.erase(group_icon(group));
+  InvalidateRect(ui.hwnd, nullptr, FALSE);
 }
 void layout() {
   ui.height = 84.f + num(L"rows") * 78;
@@ -373,9 +377,11 @@ void render() {
   }
   float footer = ui.height - 30;
   fill(dc.Get(), {14, footer, ui.width - 28, .7f}, 0, fg, .11f);
-  Str groupName = get(L"group-name", num(L"group"));
+  int group = num(L"group");
+  Str groupName = get(L"group-name", group);
+  app_icon(group_icon(group), {16, footer + 6, 18, 18}, true);
   label(ui.taskbarDrop ? L"松开加入 · " + groupName : groupName,
-        {19, footer + 3, ui.width - 65, 24}, ui.taskbarDrop ? accent : fg, false);
+        {40, footer + 3, ui.width - 86, 24}, ui.taskbarDrop ? accent : fg, false);
   for (int i = 0; i < 3; i++)
     fill(dc.Get(), {ui.width - 33 + i * 5.f, footer + 14, 2.8f, 2.8f}, 1.4f, fg);
   int pages = (num(L"count") + num(L"rows") * 3 - 1) / (num(L"rows") * 3);

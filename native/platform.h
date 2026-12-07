@@ -77,6 +77,7 @@ void render();
 void reset_renderer();
 void release_idle_graphics();
 void resize_renderer();
+void refresh_group_icon(int group);
 void layout();
 HBITMAP shell_image(const Str &target, int size);
 bool write_icon(const Str &path);

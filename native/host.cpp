@@ -275,12 +275,27 @@ static void select_item(int i, int mode = 0, HWND h = nullptr) {
   else
     error(L"Windows 未能打开或激活此项目。");
 }
+static void sync_group_icon(int group) {
+  refresh_group_icon(group);
+  if (group != 0 || !tray.hWnd)
+    return;
+  HICON icon = (HICON)LoadImageW(nullptr, group_icon(group).c_str(), IMAGE_ICON, 32, 32, LR_LOADFROMFILE);
+  if (!icon)
+    return;
+  HICON old = tray.hIcon;
+  tray.hIcon = icon;
+  Shell_NotifyIconW(NIM_MODIFY, &tray);
+  if (old)
+    DestroyIcon(old);
+}
 static void flush_icons() {
   KillTimer(ui.hwnd, SAVE_ICON);
   pendingGroup = -1;
   int g = num(L"group");
   if (!make_link(g))
     error(L"分组图标或快捷方式写入失败，请检查图像和配置目录。");
+  else
+    sync_group_icon(g);
 }
 
 static void pin_guide(int group) {
@@ -393,6 +408,8 @@ static void menu(POINT p, bool manager, int item = -1) {
           edit(L"group", i);
           if (!make_link(i, true))
             error(L"无法刷新此分组的快捷方式：" + get(L"group-name", i));
+          else
+            sync_group_icon(i);
         }
         watch(ui.hwnd);
       }
