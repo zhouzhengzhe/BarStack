@@ -25,7 +25,8 @@ static ComPtr<IDCompositionDevice> comp;
 static ComPtr<IDCompositionTarget> ct;
 static ComPtr<IDCompositionVisual> visual;
 static ComPtr<IDCompositionEffectGroup> opacity;
-static constexpr unsigned appSize = 40;
+static constexpr float appSize = 36, hoverScale = 1.16f;
+static constexpr unsigned appRasterSize = 42; // One cached bitmap for the entire hover curve.
 using ImageKey = std::pair<Str, UINT>;
 struct DisplayIcon {
   ComPtr<ID2D1Bitmap> bitmap;
@@ -175,7 +176,7 @@ static bool device() {
       for (int child = 0; child < 4; ++child)
         load(get(L"target", cell.index, child), 14);
     } else
-      load(get(L"target", cell.index), appSize);
+      load(get(L"target", cell.index), appRasterSize);
   }
   if (!text_formats())
     return false;
@@ -283,7 +284,7 @@ static void paint_glass() {
     lastDark = ui.dark;
   }
   glassWash->SetEndPoint(Point2F(ui.width * .5f, ui.height));
-  auto shape = RoundedRect(RectF(.5f, .5f, ui.width - .5f, ui.height - .5f), 9, 9);
+  auto shape = RoundedRect(RectF(.5f, .5f, ui.width - .5f, ui.height - .5f), panelRadius, panelRadius);
   dc->FillRoundedRectangle(shape, glassWash.Get());
   dc->DrawRoundedRectangle(shape, glassRim.Get(), 1.f);
 }
@@ -438,15 +439,15 @@ void refresh_due_icons(ULONGLONG now) {
     InvalidateRect(ui.hwnd, nullptr, FALSE);
   }
 }
-static void app_icon(Str target, Box b, bool file = false, const Str &name = {}) {
+static void app_icon(Str target, Box b, const Str &name = {}, float rasterSize = 0) {
   if (target.empty())
     return;
-  ImageKey key{std::move(target), physical_size(b.w)};
+  ImageKey key{std::move(target), physical_size(rasterSize ? rasterSize : b.w)};
   auto now = GetTickCount64();
   auto &image = images[key];
   if (now >= image.expires) {
     image.expires = now + 5000;
-    if (const auto *icon = thumbnail(key, file)) {
+    if (const auto *icon = thumbnail(key, false)) {
       ComPtr<ID2D1Bitmap> bmp;
       auto props = BitmapProperties(PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
       if (SUCCEEDED(dc->CreateBitmap(SizeU(icon->width, icon->height), icon->data.data(),
@@ -479,7 +480,8 @@ void refresh_group_icon(int group) {
   InvalidateRect(ui.hwnd, nullptr, FALSE);
 }
 void layout() {
-  ui.height = 84.f + num(L"rows") * 78;
+  const int rows = num(L"rows"), cap = rows * 3, n = num(L"count");
+  ui.height = gridTop + rows * (tileHeight + tileGap) - tileGap + 11;
   ui.tabs.clear();
   ui.cells.clear();
   int shown = std::min(3, num(L"tabs"));
@@ -489,18 +491,24 @@ void layout() {
     ui.tabStart = sel;
   if (sel >= ui.tabStart + shown)
     ui.tabStart = sel - shown + 1;
-  ui.back = {18, 12, ui.width - 36, 32};
-  float tabX = 14;
+  ui.more = {ui.width - 43, 7, 32, 30};
+  ui.pageLabel = {ui.more.x - 42, 7, 42, 30};
+  float headerEnd = n > cap ? ui.pageLabel.x : ui.more.x;
+  ui.back = {18, 7, headerEnd - 20, 30};
+  float tabX = 13;
+  float tabMax = (headerEnd - tabX) / std::max(1, shown) - 4;
   for (int j = 0; j < shown; j++) {
     int i = ui.tabStart + j;
     float width = std::clamp(30.f + get(L"tab-name", i).size() * 13.f, 57.f, 92.f);
-    ui.tabs.push_back({i, {tabX, 13, width, 29}});
-    tabX += width + 5;
+    width = std::min(width, tabMax);
+    ui.tabs.push_back({i, {tabX, 8, width, 28}});
+    tabX += width + 4;
   }
-  int cap = num(L"rows") * 3, n = num(L"count");
   ui.page = std::clamp(ui.page, 0, std::max(0, (n - 1) / cap));
+  float tileWidth = (ui.width - 26 - 2 * tileGap) / 3;
   for (int j = 0; j < cap && ui.page * cap + j < n; j++)
-    ui.cells.push_back({ui.page * cap + j, {12 + (j % 3) * 98.f, 56 + (j / 3) * 78.f, 96, 75}});
+    ui.cells.push_back({ui.page * cap + j, {13 + (j % 3) * (tileWidth + tileGap),
+                      gridTop + (j / 3) * (tileHeight + tileGap), tileWidth, tileHeight}});
 }
 void render() {
   if (!device()) {
@@ -526,11 +534,19 @@ void render() {
   float zoom = 1 + (ui.motionScale - 1) * remain;
   dc->SetTransform(Matrix3x2F::Scale(zoom, zoom, Point2F(ui.width / 2, ui.height / 2)) *
                    Matrix3x2F::Translation(ui.motionX * remain, ui.motionY * remain));
-  if (opacity)
-    opacity->SetOpacity(
-        ui.closingAt ? std::clamp(1.f - (GetTickCount64() - ui.closingAt) / 90.f, 0.f, 1.f) : 1.f);
+  if (opacity) {
+    auto frameTime = GetTickCount64();
+    float alpha = ui.openingAt ? std::min(1.f, (frameTime - ui.openingAt) / 125.f) : 1.f;
+    if (ui.closingAt)
+      alpha *= std::max(0.f, 1.f - (frameTime - ui.closingAt) / 90.f);
+    opacity->SetOpacity(alpha);
+  }
   Str parent = get(L"parent");
-  if (parent.empty()) {
+  if (ui.taskbarDrop)
+    label(L"松开加入 · " + get(L"group-name", num(L"group")), ui.back, accent, false, true);
+  else if (parent.empty() && ui.tabs.size() == 1)
+    label(get(L"tab-name", ui.tabs.front().index), ui.back, fg, false, true);
+  else if (parent.empty()) {
     for (auto tab : ui.tabs) {
       bool sel = tab.index == num(L"tab");
       if (sel)
@@ -552,7 +568,7 @@ void render() {
   auto cells = ui.cells;
   bool inSource = ui.dragging && num(L"tab") == ui.dragOriginTab;
   if (ui.dragging && !ui.outside)
-    cells.push_back({-1, {0, 0, 96, 75}});
+    cells.push_back({-1, {0, 0, ui.cells.empty() ? 90.f : ui.cells.front().box.w, tileHeight}});
   if (!inSource)
     offsets.clear();
   for (auto c : cells) {
@@ -590,7 +606,7 @@ void render() {
       POINT cursor = ui.last;
       ScreenToClient(ui.hwnd, &cursor);
       r.x = cursor.x / ui.scale - r.w / 2;
-      r.y = cursor.y / ui.scale - 25;
+      r.y = cursor.y / ui.scale - r.h / 2;
       fill(dc.Get(), r, 12, ui.dark ? 0x333c48 : 0xe9eff9, .95f);
     }
     if (ui.merge && c.index == ui.over)
@@ -600,39 +616,36 @@ void render() {
       fill(dc.Get(), r, 11, accent, .25f);
     else if (lift > 0)
       fill(dc.Get(), r, 11, 0xffffff, (ui.dark ? .12f : .55f) * lift);
-    float x = r.x + (r.w - 34) / 2, y = r.y + (num(L"labels") ? 7 : 16);
-    float iconY = y - (ui.animations ? 4.f * lift : 0.f);
+    float motion = ui.animations ? lift : 0.f;
+    float centerX = r.x + r.w / 2, centerY = r.y + r.h / 2 - 4.f * motion;
+    D2D1_MATRIX_3X2_F previous;
+    dc->GetTransform(&previous);
+    float scale = 1 + (hoverScale - 1) * motion;
+    dc->SetTransform(Matrix3x2F::Scale(scale, scale, Point2F(centerX, centerY)) * previous);
+    float x = centerX - appSize / 2, y = centerY - appSize / 2;
     const auto name = floating ? ui.dragName : get(L"name", c.index);
     if (group) {
-      fill(dc.Get(), {x - 2, iconY - 2, 38, 38}, 9, accent, .17f);
+      fill(dc.Get(), {x, y, appSize, appSize}, 9, accent, .17f);
       for (int k = 0; k < 4; k++)
         app_icon(floating ? ui.dragChildren[k] : get(L"target", c.index, k),
-                 {x + 2 + (k % 2) * 16.f, iconY + 2 + (k / 2) * 16.f, 14, 14});
+                 {x + 3 + (k % 2) * 16.f, y + 3 + (k / 2) * 16.f, 14, 14});
     } else
-      app_icon(floating ? ui.dragTarget : get(L"target", c.index), {x - 3, iconY - 3, appSize, appSize},
-               false, name);
-    if (num(L"labels"))
-      label(name, {r.x + 3, y + 37, r.w - 6, 20}, fg);
+      app_icon(floating ? ui.dragTarget : get(L"target", c.index), {x, y, appSize, appSize},
+               name, appRasterSize);
+    dc->SetTransform(previous);
     if (!floating && c.index < (int)ui.windows.size() && !ui.windows[c.index].empty()) {
       auto &v = ui.windows[c.index];
       bool active = v.size() > 1 || v[0].hwnd == ui.previous;
-      float w = active ? 17.f : 5.f;
-      fill(dc.Get(), {r.x + (r.w - w) / 2, r.y + 68, w, 3}, 2, active ? accent : fg);
+      float w = active ? 10.f : 4.f;
+      fill(dc.Get(), {centerX - w / 2, r.y + r.h - 6, w, 2.5f}, 1.25f, active ? accent : fg, .70f);
     }
   }
-  float footer = ui.height - 30;
-  fill(dc.Get(), {14, footer, ui.width - 28, .7f}, 0, fg, .11f);
-  int group = num(L"group");
-  Str groupName = get(L"group-name", group);
-  app_icon(group_icon(group), {16, footer + 6, 18, 18}, true);
-  label(ui.taskbarDrop ? L"松开加入 · " + groupName : groupName,
-        {40, footer + 3, ui.width - 86, 24}, ui.taskbarDrop ? accent : fg, false);
   for (int i = 0; i < 3; i++)
-    fill(dc.Get(), {ui.width - 33 + i * 5.f, footer + 14, 2.8f, 2.8f}, 1.4f, fg);
+    fill(dc.Get(), {ui.more.x + 10 + i * 5.f, ui.more.y + 14, 2.5f, 2.5f}, 1.25f, fg, .65f);
   int pages = (num(L"count") + num(L"rows") * 3 - 1) / (num(L"rows") * 3);
   if (pages > 1 && !ui.taskbarDrop)
     label(std::to_wstring(ui.page + 1) + L" / " + std::to_wstring(pages),
-          {10, ui.height - 25, ui.width - 20, 19}, fg);
+          ui.pageLabel, fg);
   dc->SetTransform(Matrix3x2F::Identity());
   auto hr = dc->EndDraw();
   if (FAILED(hr) || FAILED(swapchain->Present(IsWindowVisible(ui.hwnd) ? 1 : 0, 0)))

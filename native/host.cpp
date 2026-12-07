@@ -223,12 +223,15 @@ static void show(int g, RECT anchor, bool clicked) {
                       ? POINT{before.left, before.top}
                       : POINT{x, y};
   ui.slideEnd = {x, y};
-  ui.motionScale = switching || !ui.animations ? 1.f : .95f;
+  if (!switching && ui.animations)
+    ui.slideStart.y += std::clamp<LONG>(anchor.top - dest.bottom, 0, lround(8 * ui.scale));
+  ui.motionScale = switching || !ui.animations ? 1.f : .94f;
   // Scale content towards the initiating button, including when the panel is clamped at an edge.
   ui.motionX = (1 - ui.motionScale) * ((anchor.left + anchor.right - 2 * x) / (2 * ui.scale) - ui.width / 2);
   ui.motionY = (1 - ui.motionScale) * ((anchor.top - y) / ui.scale - ui.height / 2);
   ui.closingAt = 0;
   ui.shownAt = GetTickCount64();
+  ui.openingAt = switching || !ui.animations ? 0 : ui.shownAt;
   ui.windows.clear();
   SetWindowPos(ui.hwnd, HWND_TOPMOST, ui.slideStart.x, ui.slideStart.y, w, h, SWP_NOACTIVATE);
   render();
@@ -649,9 +652,21 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     ui.taskbarDrop = false;
     InvalidateRect(h, nullptr, FALSE);
     return 0;
-  case WM_SIZE:
+  case WM_SIZE: {
+    // Clip the compositor's backdrop as well as the Direct2D rim to the same silhouette.
+    static SIZE previous{};
+    static int previousDiameter = 0;
+    int width = LOWORD(l), height = HIWORD(l), diameter = lround(2 * panelRadius * ui.scale);
+    if (width && height && (width != previous.cx || height != previous.cy || diameter != previousDiameter)) {
+      previous = {width, height};
+      previousDiameter = diameter;
+      HRGN clip = CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter);
+      if (clip && !SetWindowRgn(h, clip, FALSE))
+        DeleteObject(clip);
+    }
     resize_renderer();
     return 0;
+  }
   case WM_SETTINGCHANGE:
     refresh_taskbars();
     if (ui.hwnd) {
@@ -807,7 +822,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       SetCapture(h);
     return 0;
   case WM_LBUTTONUP: {
-    if (!ui.dragging && p.y / ui.scale >= ui.height - 30 && p.x / ui.scale >= ui.width - 48) {
+    if (!ui.dragging && ui.press < 0 && ui.more.hit(p.x / ui.scale, p.y / ui.scale)) {
       ClientToScreen(h, &p);
       menu(p, false);
       return 0;
@@ -869,13 +884,14 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
   case WM_MOUSEWHEEL: {
     ScreenToClient(h, &p);
     int d = GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1;
-    if (p.y < 51 * ui.scale && get(L"parent").empty()) {
+    bool inHeader = p.y < gridTop * ui.scale;
+    if (inHeader && get(L"parent").empty()) {
       edit(L"tab", std::clamp(num(L"tab") + d, 0, num(L"tabs") - 1));
       ui.page = 0;
     } else
       ui.page += d;
-    ui.motionX = p.y < 51 * ui.scale ? d * 24.f : 0;
-    ui.motionY = p.y >= 51 * ui.scale ? d * 32.f : 0;
+    ui.motionX = inHeader ? d * 24.f : 0;
+    ui.motionY = inHeader ? 0 : d * 32.f;
     ui.motionScale = 1;
     ui.shownAt = GetTickCount64();
     refresh();

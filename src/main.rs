@@ -129,7 +129,6 @@ unsafe extern "C" fn bs_get(key: *const u16, index: i32, child: i32) -> *const u
                 .map(Item::launch_target)
                 .unwrap_or_default(),
             "rows" => c.settings.grid_rows.clamp(3, 4).to_string(),
-            "labels" => u8::from(c.settings.show_item_labels).to_string(),
             "shift" => u8::from(c.settings.drag_out_require_shift).to_string(),
             "guard" => u8::from(c.settings.fullscreen_guard_per_monitor).to_string(),
             "open" => c.settings.hover_open_delay_ms.to_string(),

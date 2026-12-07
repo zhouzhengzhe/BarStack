@@ -104,6 +104,13 @@ def scenario(exe, home):
         subprocess.run([exe, "--toggle", "daily"], env=env, check=True, timeout=4)
         wait(lambda: not u.IsWindowVisible(h), "second click closes the group")
         toggle("daily")
+        # The menu lives in the header; opening it must not activate the last grid item.
+        more = layout_point(275, 22)
+        u.PostMessageW(h, 0x201, 1, more)
+        u.PostMessageW(h, 0x202, 0, more)
+        popup = wait(lambda: window(process.pid, "#32768"), "header menu opens")
+        u.PostMessageW(popup, WM_KEYDOWN, 27, 0)
+        wait(lambda: not u.IsWindowVisible(popup), "header menu closes")
         first = lambda: read()["groups"][0]["tabs"][0]["items"]
         original = [i["name"] for i in first()]
         assert len(original) >= 2

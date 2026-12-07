@@ -60,7 +60,7 @@ def exercise(exe, home):
             mouse(0x200, 330, 88, 1 | keys)
             mouse(0x202, 330, 88, keys)
 
-        assert rect.bottom - rect.top == round((84 + 4 * 78) * scale)
+        assert rect.bottom - rect.top == round(324 * scale)
         u.SendMessageW(
             h,
             0x20A,

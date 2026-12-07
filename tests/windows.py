@@ -91,8 +91,8 @@ def exercise(exe, home):
             dpi = u.GetDpiForWindow(host) / 96
             if u.GetForegroundWindow() != host:
                 # A background test runner cannot transfer foreground permission via IPC.
-                # Focus the empty strip below the tabs before exercising the command.
-                p = w.POINT(round(120 * dpi), round(47 * dpi))
+                # Focus the blank header space between this fixture's single tab and menu.
+                p = w.POINT(round(145 * dpi), round(22 * dpi))
                 u.ClientToScreen(host, c.byref(p))
                 u.SetCursorPos(p.x, p.y)
                 u.WindowFromPoint.argtypes = [w.POINT]

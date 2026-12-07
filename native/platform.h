@@ -29,6 +29,7 @@ struct WindowInfo {
   HWND hwnd;
   Str title;
 };
+constexpr float panelRadius = 20, gridTop = 43, tileHeight = 66, tileGap = 2;
 struct State {
   HWND hwnd{};
   RECT anchor{}, work{};
@@ -37,7 +38,7 @@ struct State {
   bool dragging = false, outside = false, merge = false, dark = true, animations = true;
   ULONGLONG hoverChanged = 0;
   float motionX = 0, motionY = 5, motionScale = .98f;
-  ULONGLONG closingAt = 0;
+  ULONGLONG closingAt = 0, openingAt = 0;
   POINT down{}, last{}, slideStart{}, slideEnd{};
   ULONGLONG overSince = 0, tabSince = 0, leaveSince = 0, shownAt = 0;
   std::vector<Cell> cells, tabs;
@@ -47,8 +48,8 @@ struct State {
   std::vector<Str> dragChildren;
   std::vector<std::vector<WindowInfo>> windows;
   HWND previous{};
-  Box back{};
-  float width = 316, height = 340;
+  Box back{}, more{}, pageLabel{};
+  float width = 302, height = 256;
 };
 extern State ui;
 extern "C" RECT bs_place(RECT anchor, RECT work, int width, int height, int gap);
