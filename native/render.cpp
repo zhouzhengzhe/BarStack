@@ -17,6 +17,8 @@ static ComPtr<ID2D1Factory1> factory;
 static ComPtr<IWICImagingFactory> wic;
 static ComPtr<IDWriteFactory> dw;
 static ComPtr<ID2D1DeviceContext> dc;
+static ComPtr<ID2D1LinearGradientBrush> glassWash;
+static ComPtr<ID2D1SolidColorBrush> glassRim;
 static ComPtr<IDXGISwapChain1> swapchain;
 static ComPtr<ID2D1Bitmap1> frameTarget;
 static ComPtr<IDCompositionDevice> comp;
@@ -79,6 +81,8 @@ void reset_renderer() {
   if (dc)
     dc->SetTarget(nullptr);
   frameTarget.Reset();
+  glassWash.Reset();
+  glassRim.Reset();
   if (dc) {
     ComPtr<ID2D1Device> device;
     dc->GetDevice(&device);
@@ -226,6 +230,62 @@ static void fill(ID2D1RenderTarget *t, Box r, float radius, unsigned rgb, float 
   ComPtr<ID2D1SolidColorBrush> b;
   if (SUCCEEDED(t->CreateSolidColorBrush(ColorF(rgb, alpha), &b)))
     t->FillRoundedRectangle(RoundedRect(rect(r), radius, radius), b.Get());
+}
+// Sample the old curve on pointer changes, so crossing several cells can reverse a lift in flight.
+static std::map<int, float> liftOrigins;
+static float hover_lift(int index, ULONGLONG now) {
+  float to = index == ui.hover ? 1.f : 0.f;
+  if (!ui.hoverChanged || !ui.animations)
+    return to;
+  float remaining = 1.f - std::min(1.f, (now - ui.hoverChanged) / 140.f);
+  auto previous = liftOrigins.find(index);
+  float from = previous == liftOrigins.end() ? 0.f : previous->second;
+  return to + (from - to) * remaining * remaining * remaining;
+}
+void reset_hover() {
+  ui.hover = -1;
+  ui.hoverChanged = 0;
+  liftOrigins.clear();
+}
+void set_hovered_item(int index) {
+  if (index == ui.hover)
+    return;
+  auto now = GetTickCount64();
+  std::map<int, float> sampled;
+  for (const auto &cell : ui.cells) {
+    float lift = hover_lift(cell.index, now);
+    if (lift > 0)
+      sampled.emplace(cell.index, lift);
+  }
+  liftOrigins.swap(sampled);
+  ui.hover = index;
+  ui.hoverChanged = ui.animations ? now : 0;
+  InvalidateRect(ui.hwnd, nullptr, FALSE);
+}
+static void paint_glass() {
+  // The DWM transient backdrop supplies the live blur. Only tint and rim are drawn here.
+  int opacityByte = num(L"opacity");
+  static int lastOpacity = -1;
+  static bool lastDark = false;
+  if (!glassWash || !glassRim || lastOpacity != opacityByte || lastDark != ui.dark) {
+    float tint = opacityByte / 255.f;
+    D2D1_GRADIENT_STOP stops[] = {
+        {0, ColorF(ui.dark ? 0x48575f : 0xffffff, tint + (1 - tint) * .34f)},
+        {1, ColorF(ui.dark ? 0x192b31 : 0xdbebec, tint)}};
+    ComPtr<ID2D1GradientStopCollection> colors;
+    if (FAILED(dc->CreateGradientStopCollection(stops, 2, &colors)) ||
+        FAILED(dc->CreateLinearGradientBrush(LinearGradientBrushProperties(Point2F(), Point2F(1, 1)),
+                                              colors.Get(), glassWash.ReleaseAndGetAddressOf())) ||
+        FAILED(dc->CreateSolidColorBrush(ColorF(0xffffff, ui.dark ? .22f : .68f),
+                                         glassRim.ReleaseAndGetAddressOf())))
+      return;
+    lastOpacity = opacityByte;
+    lastDark = ui.dark;
+  }
+  glassWash->SetEndPoint(Point2F(ui.width * .5f, ui.height));
+  auto shape = RoundedRect(RectF(.5f, .5f, ui.width - .5f, ui.height - .5f), 9, 9);
+  dc->FillRoundedRectangle(shape, glassWash.Get());
+  dc->DrawRoundedRectangle(shape, glassRim.Get(), 1.f);
 }
 static void label(Str s, Box r, unsigned rgb, bool centered = true, bool strong = false) {
   auto fmt = strong ? normal : captionFont;
@@ -460,8 +520,7 @@ void render() {
   dc->BeginDraw();
   dc->Clear(ColorF(0, 0.f));
   auto fg = ui.dark ? 0xf2f4f8 : 0x1a2531, accent = ui.dark ? 0x9dcaff : 0x245e98;
-  fill(dc.Get(), {0, 0, ui.width, ui.height}, 11, ui.dark ? 0x18212e : 0xf4f8ff,
-       num(L"opacity") / 255.f);
+  paint_glass();
   float t = std::clamp((GetTickCount64() - ui.shownAt) / 140.f, 0.f, 1.f);
   float remain = (1 - t) * (1 - t) * (1 - t);
   float zoom = 1 + (ui.motionScale - 1) * remain;
@@ -475,7 +534,7 @@ void render() {
     for (auto tab : ui.tabs) {
       bool sel = tab.index == num(L"tab");
       if (sel)
-        fill(dc.Get(), tab.box, 16, accent, .17f);
+        fill(dc.Get(), tab.box, 12, 0xffffff, ui.dark ? .12f : .55f);
       label(get(L"tab-name", tab.index), tab.box, sel ? accent : fg, true, sel);
     }
   } else
@@ -536,17 +595,21 @@ void render() {
     }
     if (ui.merge && c.index == ui.over)
       fill(dc.Get(), {r.x + 15, r.y + 2, r.w - 30, 54}, 13, accent, .35f);
-    if (!floating && (c.index == ui.hover || c.index == ui.over))
-      fill(dc.Get(), r, 11, accent, c.index == ui.over ? .25f : .12f);
+    float lift = floating || ui.dragging || ui.taskbarDrop ? 0.f : hover_lift(c.index, now);
+    if (!floating && c.index == ui.over)
+      fill(dc.Get(), r, 11, accent, .25f);
+    else if (lift > 0)
+      fill(dc.Get(), r, 11, 0xffffff, (ui.dark ? .12f : .55f) * lift);
     float x = r.x + (r.w - 34) / 2, y = r.y + (num(L"labels") ? 7 : 16);
+    float iconY = y - (ui.animations ? 4.f * lift : 0.f);
     const auto name = floating ? ui.dragName : get(L"name", c.index);
     if (group) {
-      fill(dc.Get(), {x - 2, y - 2, 38, 38}, 9, accent, .17f);
+      fill(dc.Get(), {x - 2, iconY - 2, 38, 38}, 9, accent, .17f);
       for (int k = 0; k < 4; k++)
         app_icon(floating ? ui.dragChildren[k] : get(L"target", c.index, k),
-                 {x + 2 + (k % 2) * 16.f, y + 2 + (k / 2) * 16.f, 14, 14});
+                 {x + 2 + (k % 2) * 16.f, iconY + 2 + (k / 2) * 16.f, 14, 14});
     } else
-      app_icon(floating ? ui.dragTarget : get(L"target", c.index), {x - 3, y - 3, appSize, appSize},
+      app_icon(floating ? ui.dragTarget : get(L"target", c.index), {x - 3, iconY - 3, appSize, appSize},
                false, name);
     if (num(L"labels"))
       label(name, {r.x + 3, y + 37, r.w - 6, 20}, fg);

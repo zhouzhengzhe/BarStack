@@ -18,6 +18,7 @@ static NOTIFYICONDATAW tray{};
 static UINT taskbarCreated;
 static HWINEVENTHOOK focusHook, objectHook;
 static HWND dragTip{};
+static ULONGLONG nextTipCheck = 0;
 static TOOLINFOW tipInfo{sizeof(TOOLINFOW)};
 static bool tipVisible = false;
 static void tip(bool on, POINT p = {}) {
@@ -46,20 +47,87 @@ static int group_index(const Str &id) {
       return i;
   return -1;
 }
+// A nonactivating flyout gets a solid inactive fill from the standard system backdrop.
+// Use the optional compositor accent for hover and click alike, with the system backdrop as fallback.
+static bool apply_acrylic(bool enabled) {
+  struct AccentPolicy { int state, flags; DWORD tint; int animation; };
+  struct AttributeData { int attribute; void *data; SIZE_T size; };
+  using SetAttribute = BOOL(WINAPI *)(HWND, AttributeData *);
+  static auto set = reinterpret_cast<SetAttribute>(
+      GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetWindowCompositionAttribute"));
+  if (!set)
+    return false;
+  constexpr int accentPolicy = 19, acrylicBlurBehind = 4;
+  // The compositor takes an ABGR tint. Direct2D adds the subtle surface highlight.
+  AccentPolicy policy{enabled ? acrylicBlurBehind : 0, 0, ui.dark ? 0xb4332724u : 0x86f4f8f6u, 0};
+  AttributeData data{accentPolicy, &policy, sizeof(policy)};
+  return set(ui.hwnd, &data) && enabled;
+}
 static void apply_theme() {
   DWORD light = 1, n = sizeof(light);
   RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
                L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &n);
   ui.dark = !light;
+  BOOL animate = TRUE;
+  SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
+  ui.animations = animate != FALSE;
   BOOL dark = ui.dark;
   DwmSetWindowAttribute(ui.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
-  int round = 2, backdrop = 3;
+  auto round = DWMWCP_ROUND;
   DwmSetWindowAttribute(ui.hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &round, sizeof(round));
-  DwmSetWindowAttribute(ui.hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
   MARGINS m{-1, -1, -1, -1};
   DwmExtendFrameIntoClientArea(ui.hwnd, &m);
+  DWORD transparent = 1;
+  n = sizeof(transparent);
+  RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+               L"EnableTransparency", RRF_RT_REG_DWORD, nullptr, &transparent, &n);
+  HIGHCONTRASTW contrast{sizeof(contrast)};
+  SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0);
+  auto backdrop = DWMSBT_NONE;
+  DwmSetWindowAttribute(ui.hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
+  if (!apply_acrylic(transparent && !(contrast.dwFlags & HCF_HIGHCONTRASTON))) {
+    backdrop = DWMSBT_TRANSIENTWINDOW;
+    DwmSetWindowAttribute(ui.hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
+  }
+}
+static void dismiss_group_tip(HWND popup) {
+  if (!IsWindowVisible(ui.hwnd) || !IsWindowVisible(popup) || menuOpen || ui.dragging || ui.taskbarDrop)
+    return;
+  wchar_t cls[64]{};
+  GetClassNameW(popup, cls, ARRAYSIZE(cls));
+  if (wcscmp(cls, L"Xaml_WindowedPopupClass") && wcscmp(cls, TOOLTIPS_CLASSW))
+    return;
+  HWND owner = GetWindow(popup, GW_OWNER);
+  wchar_t ownerClass[64]{};
+  GetClassNameW(owner, ownerClass, ARRAYSIZE(ownerClass));
+  if (wcscmp(ownerClass, L"Shell_TrayWnd") && wcscmp(ownerClass, L"Shell_SecondaryTrayWnd"))
+    return;
+  POINT cursor{};
+  RECT box{}, panel{}, overlap{};
+  GetCursorPos(&cursor);
+  if (!PtInRect(&ui.anchor, cursor) || GetAncestor(WindowFromPoint(cursor), GA_ROOT) != owner ||
+      !GetWindowRect(popup, &box) || !GetWindowRect(ui.hwnd, &panel) ||
+      !IntersectRect(&overlap, &box, &panel) || box.bottom - box.top > 54 * ui.scale ||
+      (box.left + box.right) / 2 < ui.anchor.left || (box.left + box.right) / 2 >= ui.anchor.right)
+    return;
+  RECT button{};
+  if (group_button_bounds(cursor, get(L"group-id", num(L"group")), button))
+    ShowWindowAsync(popup, SW_HIDE);
+}
+static void check_group_tip(POINT cursor, ULONGLONG now) {
+  if (!PtInRect(&ui.anchor, cursor) || now < nextTipCheck)
+    return;
+  // Explorer can reuse an already visible XAML host and position it after EVENT_OBJECT_SHOW.
+  nextTipCheck = now + 120;
+  for (const auto *cls : {L"Xaml_WindowedPopupClass", TOOLTIPS_CLASSW}) {
+    HWND popup = nullptr;
+    while ((popup = FindWindowExW(nullptr, popup, cls, nullptr)))
+      dismiss_group_tip(popup);
+  }
 }
 static void CALLBACK window_event(HWINEVENTHOOK, DWORD ev, HWND h, LONG obj, LONG, DWORD, DWORD) {
+  if (ev == EVENT_OBJECT_SHOW && obj == OBJID_WINDOW && h)
+    dismiss_group_tip(h);
   if (h && h != ui.hwnd && (ev == EVENT_SYSTEM_FOREGROUND || obj == OBJID_WINDOW))
     PostMessageW(ui.hwnd, WM_WINDOWS, 0, 0);
 }
@@ -84,7 +152,8 @@ void hide() {
   focusHook = objectHook = nullptr;
   KillTimer(ui.hwnd, TICK);
   KillTimer(ui.hwnd, WINDOW_SCAN);
-  ui.press = ui.over = ui.hover = ui.dragTab = -1;
+  ui.press = ui.over = ui.dragTab = -1;
+  reset_hover();
   ui.dragging = ui.outside = ui.merge = false;
   ui.leaveSince = ui.closingAt = 0;
   tip(false);
@@ -131,7 +200,8 @@ static void show(int g, RECT anchor, bool clicked) {
     ui.previous = GetForegroundWindow();
   edit(L"group", g);
   ui.page = ui.tabStart = 0;
-  ui.press = ui.over = ui.hover = -1;
+  ui.press = ui.over = -1;
+  reset_hover();
   ui.dragging = false;
   ui.anchor = anchor;
   ui.leaveSince = 0;
@@ -153,9 +223,10 @@ static void show(int g, RECT anchor, bool clicked) {
                       ? POINT{before.left, before.top}
                       : POINT{x, y};
   ui.slideEnd = {x, y};
-  ui.motionX = 0;
-  ui.motionY = switching ? 0 : 5;
-  ui.motionScale = switching ? 1 : .98f;
+  ui.motionScale = switching || !ui.animations ? 1.f : .95f;
+  // Scale content towards the initiating button, including when the panel is clamped at an edge.
+  ui.motionX = (1 - ui.motionScale) * ((anchor.left + anchor.right - 2 * x) / (2 * ui.scale) - ui.width / 2);
+  ui.motionY = (1 - ui.motionScale) * ((anchor.top - y) / ui.scale - ui.height / 2);
   ui.closingAt = 0;
   ui.shownAt = GetTickCount64();
   ui.windows.clear();
@@ -170,6 +241,7 @@ static void show(int g, RECT anchor, bool clicked) {
   if (!objectHook)
     objectHook = SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, nullptr, window_event, 0, 0,
                                  WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+  nextTipCheck = 0;
   SetTimer(ui.hwnd, WINDOW_SCAN, 1, nullptr);
   SetTimer(ui.hwnd, TICK, 16, nullptr);
   InvalidateRect(ui.hwnd, nullptr, FALSE);
@@ -624,7 +696,13 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (w == TICK && !menuOpen) {
       GetCursorPos(&p);
       auto now = GetTickCount64();
+      check_group_tip(p, now);
       refresh_due_icons(now);
+      if (ui.hoverChanged) {
+        if (now - ui.hoverChanged >= 140)
+          ui.hoverChanged = 0;
+        InvalidateRect(h, nullptr, FALSE);
+      }
       if (ui.dragging)
         drag_position(ui.last, false);
       else if (hot(p)) {
@@ -695,6 +773,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         (abs(p.x - ui.down.x) > GetSystemMetrics(SM_CXDRAG) ||
          abs(p.y - ui.down.y) > GetSystemMetrics(SM_CYDRAG))) {
       ui.dragging = true;
+      reset_hover();
       ui.dragOriginTab = num(L"tab");
       ui.dragName = get(L"name", ui.press);
       ui.dragTarget = get(L"target", ui.press);
@@ -710,11 +789,17 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       ui.last = p;
       drag_position(p, false);
     } else if (ui.hover != i) {
-      ui.hover = i;
-      InvalidateRect(h, nullptr, FALSE);
+      if (i >= 0 && ui.hover < 0) {
+        TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, h};
+        TrackMouseEvent(&track);
+      }
+      set_hovered_item(i);
     }
     return 0;
   }
+  case WM_MOUSELEAVE:
+    set_hovered_item(-1);
+    return 0;
   case WM_LBUTTONDOWN:
     ui.down = p;
     ui.press = hit(ui.cells, p);

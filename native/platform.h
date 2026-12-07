@@ -34,7 +34,8 @@ struct State {
   RECT anchor{}, work{};
   float scale = 1;
   int page = 0, hover = -1, press = -1, over = -1, tabStart = 0, dragTab = -1;
-  bool dragging = false, outside = false, merge = false, dark = true;
+  bool dragging = false, outside = false, merge = false, dark = true, animations = true;
+  ULONGLONG hoverChanged = 0;
   float motionX = 0, motionY = 5, motionScale = .98f;
   ULONGLONG closingAt = 0;
   POINT down{}, last{}, slideStart{}, slideEnd{};
@@ -76,6 +77,8 @@ struct Hit {
 };
 constexpr UINT WM_HIT = WM_APP + 2, WM_COMMANDLINE = WM_APP + 3, WM_WINDOWS = WM_APP + 4;
 void render();
+void set_hovered_item(int index);
+void reset_hover();
 void reset_renderer();
 void release_idle_graphics();
 void resize_renderer();
