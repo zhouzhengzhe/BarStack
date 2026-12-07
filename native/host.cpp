@@ -75,6 +75,7 @@ void refresh() {
   InvalidateRect(ui.hwnd, nullptr, FALSE);
 }
 void hide() {
+  ui.taskbarDrop = false;
   if (focusHook)
     UnhookWinEvent(focusHook);
   if (objectHook)
@@ -538,10 +539,31 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
       return 0;
     if (hoverSuppressed && p.x == suppressAt.x && p.y == suppressAt.y)
       return 0;
-    if (!num(L"guard") || !fullscreen(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST)))
+    if (!num(L"guard") || !fullscreen(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST))) {
       show(group_index(hit->id), hit->rect, false);
+      ui.taskbarDrop = !hit->appId.empty() && IsWindowVisible(h) &&
+                       get(L"group-id", num(L"group")) == hit->id;
+      if (ui.taskbarDrop)
+        InvalidateRect(h, nullptr, FALSE);
+    }
     return 0;
   }
+  case WM_TASKBAR_DROP: {
+    std::unique_ptr<Hit> drop((Hit *)l);
+    if (!ui.taskbarDrop || !IsWindowVisible(h) || menuOpen ||
+        get(L"group-id", num(L"group")) != drop->id)
+      return 0;
+    POINT local = drop->point;
+    ScreenToClient(h, &local);
+    int slot = hit(ui.cells, local);
+    if (edit(L"add-taskbar", slot < 0 ? num(L"count") : slot, 0, taskbar_source(drop->appId)))
+      changed();
+    return 0;
+  }
+  case WM_TASKBAR_CANCEL:
+    ui.taskbarDrop = false;
+    InvalidateRect(h, nullptr, FALSE);
+    return 0;
   case WM_SIZE:
     resize_renderer();
     return 0;

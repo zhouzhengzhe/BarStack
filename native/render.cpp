@@ -373,11 +373,13 @@ void render() {
   }
   float footer = ui.height - 30;
   fill(dc.Get(), {14, footer, ui.width - 28, .7f}, 0, fg, .11f);
-  label(get(L"group-name", num(L"group")), {19, footer + 3, 110, 24}, fg, false);
+  Str groupName = get(L"group-name", num(L"group"));
+  label(ui.taskbarDrop ? L"松开加入 · " + groupName : groupName,
+        {19, footer + 3, ui.width - 65, 24}, ui.taskbarDrop ? accent : fg, false);
   for (int i = 0; i < 3; i++)
     fill(dc.Get(), {ui.width - 33 + i * 5.f, footer + 14, 2.8f, 2.8f}, 1.4f, fg);
   int pages = (num(L"count") + num(L"rows") * 3 - 1) / (num(L"rows") * 3);
-  if (pages > 1)
+  if (pages > 1 && !ui.taskbarDrop)
     label(std::to_wstring(ui.page + 1) + L" / " + std::to_wstring(pages),
           {10, ui.height - 25, ui.width - 20, 19}, fg);
   dc->SetTransform(Matrix3x2F::Identity());

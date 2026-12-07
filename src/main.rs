@@ -249,6 +249,10 @@ unsafe extern "C" fn bs_svg(path: *const u16, pixels: *mut u8) -> bool {
 extern "C" {
     fn desktop_run(cmd: *const u16) -> i32;
     fn bs_shell_exists(path: *const u16) -> bool;
+    fn bs_app_name(id: *const u16) -> *const u16;
+}
+fn taskbar_app_name(id: &str) -> String {
+    unsafe { string(bs_app_name(wide(id).as_ptr())) }
 }
 fn shell_app_exists(id: &str) -> bool {
     unsafe { bs_shell_exists(wide(&format!("shell:AppsFolder\\{id}")).as_ptr()) }

@@ -36,7 +36,7 @@ static Str match_group(const Str &automation, const Str &name) {
   }
   return {};
 }
-static std::vector<Hit> button_snapshot(IUIAutomation *uia, HWND bar) {
+static std::vector<Hit> button_snapshot(IUIAutomation *uia, HWND bar, bool apps = false) {
   std::vector<Hit> result;
   ComPtr<IUIAutomationElement> root;
   ComPtr<IUIAutomationCondition> condition;
@@ -64,9 +64,12 @@ static std::vector<Hit> button_snapshot(IUIAutomation *uia, HWND bar) {
     element->get_CachedName(&name);
     Hit hit{};
     hit.id = match_group(id ? id : L"", name ? name : L"");
+    if (apps && hit.id.empty() && id && wcsncmp(id, L"Appid: ", 7) == 0 &&
+        wcsncmp(id + 7, L"BarStack.", 9) != 0)
+      hit.appId = id + 7;
     SysFreeString(id);
     SysFreeString(name);
-    if (!hit.id.empty() && SUCCEEDED(element->get_CachedBoundingRectangle(&hit.rect)) &&
+    if ((!hit.id.empty() || !hit.appId.empty()) && SUCCEEDED(element->get_CachedBoundingRectangle(&hit.rect)) &&
         hit.rect.right > hit.rect.left)
       result.push_back(hit);
   }
@@ -112,6 +115,81 @@ bool group_button_bounds(POINT p, const Str &expected, RECT &bounds) {
   bounds = hit->rect;
   return true;
 }
+static void post_hit(HWND h, UINT msg, Hit hit, POINT p) {
+  hit.point = p;
+  auto owned = std::make_unique<Hit>(std::move(hit));
+  if (PostMessageW(h, msg, 0, reinterpret_cast<LPARAM>(owned.get())))
+    owned.release();
+}
+// Explorer can move the group button out from under the pointer during a native reorder.
+// Keep its original drop location until this press ends.
+struct ButtonDrag {
+  Str source;
+  std::map<HWND, std::vector<Hit>> buttons;
+  Hit target{};
+  ULONGLONG entered = 0;
+  bool armed = false;
+
+  void clear_target(HWND h) {
+    if (armed)
+      PostMessageW(h, WM_TASKBAR_CANCEL, 0, 0);
+    target = {};
+    armed = false;
+  }
+  bool update(HWND h, HWND bar, IUIAutomation *uia, POINT p, POINT previous, bool down, bool pressed) {
+    if (pressed && bar && uia && GetAncestor(WindowFromPoint(p), GA_ROOT) == bar) {
+      auto snapshot = button_snapshot(uia, bar, true);
+      for (const auto &b : snapshot)
+        if (!b.appId.empty() && PtInRect(&b.rect, p) && PtInRect(&b.rect, previous)) {
+          source = b.appId;
+          break;
+        }
+      if (!source.empty())
+        buttons.emplace(bar, std::move(snapshot));
+    }
+    if (source.empty())
+      return false;
+    RECT panel{};
+    GetWindowRect(h, &panel);
+    RECT bridge = target.rect;
+    bridge.top = panel.bottom;
+    const bool inPanel = armed && IsWindowVisible(h) &&
+                         (PtInRect(&panel, p) || PtInRect(&bridge, p));
+    bool cancelled = ((GetAsyncKeyState(VK_ESCAPE) | GetAsyncKeyState(VK_RBUTTON)) & 0x8000) != 0;
+    if (cancelled || !down) {
+      if (!cancelled && armed && ((inPanel && PtInRect(&panel, p)) || PtInRect(&target.rect, p)))
+        post_hit(h, WM_TASKBAR_DROP, target, p);
+      clear_target(h);
+      source.clear();
+      buttons.clear();
+      return true;
+    }
+    if (inPanel || (armed && PtInRect(&target.rect, p)))
+      return true;
+    const Hit *next = nullptr;
+    if (bar) {
+      if (!buttons.count(bar))
+        buttons[bar] = button_snapshot(uia, bar);
+      for (const auto &b : buttons.at(bar))
+        if (!b.id.empty() && PtInRect(&b.rect, p)) {
+          next = &b;
+          break;
+        }
+    }
+    if (!next || next->id != target.id || !EqualRect(&next->rect, &target.rect)) {
+      clear_target(h);
+      if (next) {
+        target = *next;
+        entered = GetTickCount64();
+      }
+    } else if (GetTickCount64() - entered >= 250) {
+      armed = true;
+      target.appId = source;
+      post_hit(h, WM_HIT, target, p);
+    }
+    return true;
+  }
+};
 void watch(HWND h) {
   refresh_taskbars();
   std::vector<std::pair<Str, Str>> groups;
@@ -135,8 +213,11 @@ void watch(HWND h) {
     Str prepared;
     std::map<HWND, std::vector<Hit>> cache;
     unsigned seenGeneration = 0;
+    ButtonDrag drag;
+    POINT previous{LONG_MIN, LONG_MIN};
+    bool wasDown = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
     while (IsWindow(h)) {
-      Sleep(60);
+      Sleep(drag.source.empty() ? 60 : 16);
       POINT p{};
       GetCursorPos(&p);
       HWND bar = nullptr;
@@ -146,6 +227,8 @@ void watch(HWND h) {
         guard = guardEnabled;
         if (generation != seenGeneration) {
           cache.clear();
+          drag.clear_target(h);
+          drag = {};
           seenGeneration = generation;
         }
         for (const auto &b : bars)
@@ -154,13 +237,26 @@ void watch(HWND h) {
             break;
           }
       }
+      bool dragging = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+      bool pressed = dragging && !wasDown;
+      wasDown = dragging;
+      if (pressed && bar && !uia)
+        CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia));
+      POINT before = previous;
+      previous = p;
+      if (drag.update(h, bar, uia.Get(), p, before, dragging, pressed)) {
+        sent = false;
+        prepared.clear();
+        if (!dragging)
+          cache.clear();
+        continue;
+      }
       if (!bar) {
         sent = false;
         last.x = LONG_MIN;
         prepared.clear();
         continue;
       }
-      bool dragging = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
       if (last.x != p.x || last.y != p.y) {
         last = p;
         since = GetTickCount64();
@@ -185,16 +281,10 @@ void watch(HWND h) {
             return &entry;
         return nullptr;
       };
-      auto post = [&](UINT msg, const Hit &entry) {
-        auto hit = std::make_unique<Hit>(entry);
-        hit->point = p;
-        if (PostMessageW(h, msg, 0, (LPARAM)hit.get()))
-          hit.release();
-      };
       const Hit *candidate = cached();
       if (candidate && prepared != candidate->id) {
         prepared = candidate->id;
-        post(WM_PREPARE, *candidate);
+        post_hit(h, WM_PREPARE, *candidate, p);
       } else if (!candidate)
         prepared.clear();
       extern int hover_delay(bool);
@@ -205,13 +295,13 @@ void watch(HWND h) {
       if (dragging) {
         cache[bar] = button_snapshot(uia.Get(), bar);
         if (auto current = cached())
-          post(WM_HIT, *current);
+          post_hit(h, WM_HIT, *current, p);
       } else {
         auto hit = group_at(uia.Get(), p);
         if (hit) {
           if (!candidate || candidate->id != hit->id || !EqualRect(&candidate->rect, &hit->rect))
             cache[bar] = button_snapshot(uia.Get(), bar);
-          post(WM_HIT, *hit);
+          post_hit(h, WM_HIT, *hit, p);
         } else if (candidate)
           cache.erase(bar);
       }

@@ -42,6 +42,7 @@ struct State {
   std::vector<Cell> cells, tabs;
   int dragOriginTab = -1;
   Str dragName, dragTarget;
+  bool taskbarDrop = false;
   std::vector<Str> dragChildren;
   std::vector<std::vector<WindowInfo>> windows;
   HWND previous{};
@@ -55,6 +56,7 @@ bool make_link(int group, bool force = false);
 void reveal(const Str &path);
 Str shortcut(int group);
 Str shortcut_directory();
+Str taskbar_source(const Str &id);
 Str group_icon(int group);
 Str pick_file(bool icon);
 Str ask_name(HWND owner, const wchar_t *title);
@@ -68,6 +70,7 @@ struct Hit {
   Str id;
   RECT rect;
   POINT point;
+  Str appId;
 };
 constexpr UINT WM_HIT = WM_APP + 2, WM_COMMANDLINE = WM_APP + 3, WM_WINDOWS = WM_APP + 4;
 void render();
@@ -89,3 +92,4 @@ void listen_pipe(Str pipe, HWND window);
 bool group_button_bounds(POINT p, const Str &group, RECT &bounds);
 Str group_appid(const Str &id);
 constexpr UINT WM_PREPARE = WM_APP + 5;
+constexpr UINT WM_TASKBAR_DROP = WM_APP + 6, WM_TASKBAR_CANCEL = WM_APP + 7;

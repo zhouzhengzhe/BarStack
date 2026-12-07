@@ -363,9 +363,31 @@ impl Cursor {
                 i.glyph_path = value.into();
                 i.cache_version = i.cache_version.wrapping_add(1);
             }
-            "add" => {
-                let item = Item::from_path(Path::new(value))?;
+            "add" | "add-taskbar" => {
+                let path = Path::new(value);
+                let item = if op == "add-taskbar" && !path.is_absolute() {
+                    let name = crate::taskbar_app_name(value);
+                    if name.is_empty() {
+                        return Err("Windows 未提供此任务栏应用的启动入口。".into());
+                    }
+                    Item {
+                        kind: "uwp".into(),
+                        name,
+                        aumid: value.into(),
+                        ..Item::default()
+                    }
+                } else {
+                    Item::from_path(path)?
+                };
                 let list = self.items_mut(c);
+                if op == "add-taskbar"
+                    && list.iter().any(|i| {
+                        i.launch_target()
+                            .eq_ignore_ascii_case(&item.launch_target())
+                    })
+                {
+                    return Ok(());
+                }
                 list.insert(a.min(list.len()), item);
             }
             "remove" | "move" | "merge" | "transfer" => {

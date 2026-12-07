@@ -13,17 +13,18 @@ Str executable() {
   GetModuleFileNameW(nullptr, p, 32768);
   return p;
 }
+static Str identity_hash(const Str &value) {
+  uint64_t hash = 14695981039346656037ull;
+  for (wchar_t ch : value) {
+    hash ^= towlower(ch);
+    hash *= 1099511628211ull;
+  }
+  return std::to_wstring(hash);
+}
 Str group_appid(const Str &id) {
-  static const Str prefix = [] {
-    if (!GetEnvironmentVariableW(L"BARSTACK_HOME", nullptr, 0))
-      return Str(L"BarStack.Group.");
-    uint64_t hash = 14695981039346656037ull;
-    for (wchar_t ch : get(L"dir")) {
-      hash ^= towlower(ch);
-      hash *= 1099511628211ull;
-    }
-    return L"BarStack.Profile." + std::to_wstring(hash) + L".";
-  }();
+  static const Str prefix = GetEnvironmentVariableW(L"BARSTACK_HOME", nullptr, 0)
+                                ? L"BarStack.Profile." + identity_hash(get(L"dir")) + L"."
+                                : Str(L"BarStack.Group.");
   return prefix + id;
 }
 Str shortcut_directory() {
@@ -54,6 +55,30 @@ static bool pinned_match(const fs::path &p, const Str &id) {
       SUCCEEDED(s->GetValue(PKEY_AppUserModel_ID, &v)) && v.vt == VT_LPWSTR && v.pwszVal == id;
   PropVariantClear(&v);
   return match;
+}
+Str taskbar_source(const Str &id) {
+  PWSTR folder = nullptr;
+  if (FAILED(SHGetKnownFolderPath(FOLDERID_UserPinned, 0, nullptr, &folder)))
+    return id;
+  fs::path pins = fs::path(folder) / L"TaskBar";
+  CoTaskMemFree(folder);
+  std::error_code ec;
+  for (const auto &entry : fs::directory_iterator(pins, ec)) {
+    auto path = entry.path();
+    if (_wcsicmp(path.extension().c_str(), L".lnk") || !pinned_match(path, id))
+      continue;
+    // Keep the original launch arguments and icon even if the user later unpins the app.
+    auto dir = fs::path(get(L"dir")) / L"TaskbarLinks" / identity_hash(id);
+    fs::create_directories(dir, ec);
+    auto saved = dir / path.filename();
+    auto staged = saved.wstring() + L".tmp";
+    if (!ec && CopyFileW(path.c_str(), staged.c_str(), FALSE) &&
+        MoveFileExW(staged.c_str(), saved.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+      return saved.wstring();
+    DeleteFileW(staged.c_str());
+    break;
+  }
+  return id;
 }
 bool make_link(int group, bool force) {
   Str file = shortcut(group), app = executable(), id = group_appid(get(L"group-id", group));
@@ -148,6 +173,18 @@ Str pick_file(bool icon) {
 extern "C" bool bs_shell_exists(const wchar_t *path) {
   ComPtr<IShellItem> item;
   return SUCCEEDED(SHCreateItemFromParsingName(path, nullptr, IID_PPV_ARGS(&item)));
+}
+extern "C" const wchar_t *bs_app_name(const wchar_t *id) {
+  static thread_local Str name;
+  name.clear();
+  ComPtr<IShellItem> item;
+  PWSTR display = nullptr;
+  Str path = Str(L"shell:AppsFolder\\") + id;
+  if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
+      SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &display)) && display)
+    name = display;
+  CoTaskMemFree(display);
+  return name.c_str();
 }
 HBITMAP shell_image(const Str &target, int size) {
   ComPtr<IShellItemImageFactory> f;

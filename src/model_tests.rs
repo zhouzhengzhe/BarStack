@@ -81,3 +81,18 @@ fn remove_never_touches_target() {
     assert!(dir.is_dir());
     fs::remove_dir(dir).unwrap();
 }
+
+#[test]
+fn taskbar_drop_inserts_once_per_tab() {
+    let exe = std::env::current_exe().unwrap();
+    let target = exe.to_str().unwrap();
+    let mut cfg = config();
+    let mut cursor = Cursor::default();
+    cursor.edit(&mut cfg, "add-taskbar", 1, 0, target).unwrap();
+    cursor.edit(&mut cfg, "add-taskbar", 3, 0, target).unwrap();
+    assert_eq!(cursor.items(&cfg).len(), 4);
+    assert_eq!(cursor.items(&cfg)[1].target, target);
+    cursor.edit(&mut cfg, "tab", 1, 0, "").unwrap();
+    cursor.edit(&mut cfg, "add-taskbar", 0, 0, target).unwrap();
+    assert_eq!(cursor.items(&cfg)[0].target, target);
+}
