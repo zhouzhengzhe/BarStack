@@ -91,8 +91,10 @@ unsafe extern "C" fn bs_get(key: *const u16, index: i32, child: i32) -> *const u
             "group" => cur.group.to_string(),
             "tab" => cur.tab.to_string(),
             "tabs" => g.tabs.len().to_string(),
+            "tab-id" => g.tabs.get(i).map(|t| t.id.clone()).unwrap_or_default(),
             "tab-name" => g.tabs.get(i).map(|t| t.name.clone()).unwrap_or_default(),
             "count" => items.len().to_string(),
+            "item-receipt" => cur.item_receipt(c, i).unwrap_or_default(),
             "parent" => {
                 let mut path = cur.clone();
                 path.path

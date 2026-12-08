@@ -56,29 +56,213 @@ static bool pinned_match(const fs::path &p, const Str &id) {
   PropVariantClear(&v);
   return match;
 }
-Str taskbar_source(const Str &id) {
+static constexpr wchar_t appsPrefix[] = L"shell:AppsFolder\\";
+Str pin_identity(const Str &path) {
+  if (path.rfind(appsPrefix, 0) == 0)
+    return path.substr(wcslen(appsPrefix));
+  ComPtr<IShellItem2> item;
+  PWSTR value = nullptr;
+  Str id;
+  if (SUCCEEDED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) &&
+      SUCCEEDED(item->GetString(PKEY_AppUserModel_ID, &value)) && value)
+    id = value;
+  CoTaskMemFree(value);
+  return id;
+}
+struct LaunchCommand {
+  Str exe, args, cwd;
+  bool admin = false;
+};
+static LaunchCommand launch_command(const fs::path &path) {
+  if (!_wcsicmp(path.extension().c_str(), L".exe"))
+    return {path.wstring(), {}};
+  ComPtr<IShellLinkW> link;
+  ComPtr<IPersistFile> file;
+  wchar_t exe[32768]{}, args[32768]{}, cwd[32768]{};
+  if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) ||
+      FAILED(link.As(&file)) || FAILED(file->Load(path.c_str(), STGM_READ)) ||
+      FAILED(link->GetPath(exe, ARRAYSIZE(exe), nullptr, SLGP_RAWPATH)) ||
+      FAILED(link->GetArguments(args, ARRAYSIZE(args))))
+    return {};
+  if (FAILED(link->GetWorkingDirectory(cwd, ARRAYSIZE(cwd))))
+    return {};
+  ComPtr<IShellLinkDataList> data;
+  DWORD flags = 0;
+  if (FAILED(link.As(&data)) || FAILED(data->GetFlags(&flags)))
+    return {};
+  return {exe, args, cwd, (flags & SLDF_RUNAS_USER) != 0};
+}
+static fs::path find_pin(const Str &id, bool &ambiguous) {
   PWSTR folder = nullptr;
   if (FAILED(SHGetKnownFolderPath(FOLDERID_UserPinned, 0, nullptr, &folder)))
-    return id;
+    return {};
   fs::path pins = fs::path(folder) / L"TaskBar";
   CoTaskMemFree(folder);
   std::error_code ec;
-  for (const auto &entry : fs::directory_iterator(pins, ec)) {
-    auto path = entry.path();
-    if (_wcsicmp(path.extension().c_str(), L".lnk") || !pinned_match(path, id))
+  fs::path match;
+  for (fs::directory_iterator it(pins, ec), end; !ec && it != end; it.increment(ec)) {
+    auto path = it->path();
+    if (_wcsicmp(path.extension().c_str(), L".lnk"))
       continue;
-    // Keep the original launch arguments and icon even if the user later unpins the app.
-    auto dir = fs::path(get(L"dir")) / L"TaskbarLinks" / identity_hash(id);
-    fs::create_directories(dir, ec);
-    auto saved = dir / path.filename();
-    auto staged = saved.wstring() + L".tmp";
-    if (!ec && CopyFileW(path.c_str(), staged.c_str(), FALSE) &&
-        MoveFileExW(staged.c_str(), saved.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-      return saved.wstring();
-    DeleteFileW(staged.c_str());
+    Str stored = pin_identity(path.wstring());
+    bool matches = !_wcsicmp(stored.c_str(), id.c_str()) || pinned_match(path, id);
+    if (!matches && stored.empty() && fs::path(id).is_absolute()) {
+      auto command = launch_command(path);
+      matches = command.args.empty() && !_wcsicmp(command.exe.c_str(), id.c_str());
+    }
+    if (matches) {
+      if (!match.empty()) {
+        ambiguous = true;
+        return {};
+      }
+      match = path;
+    }
+  }
+  return match;
+}
+// Look up the canonical verb on this precise Shell item. Never invoke a default menu action.
+static bool unpin_verb(const Str &path, bool invoke) {
+  ComPtr<IShellItem> item;
+  ComPtr<IContextMenu> context;
+  if (FAILED(SHCreateItemFromParsingName(path.c_str(), nullptr, IID_PPV_ARGS(&item))) ||
+      FAILED(item->BindToHandler(nullptr, BHID_SFUIObject, IID_PPV_ARGS(&context))))
+    return false;
+  HMENU menu = CreatePopupMenu();
+  if (!menu)
+    return false;
+  HRESULT entries = context->QueryContextMenu(menu, 0, 1, 0x7fff, CMF_NORMAL);
+  bool ok = false;
+  // A handler can reserve IDs for both pin and unpin while displaying neither.
+  // Only a command actually offered in the user's menu describes its current state.
+  for (int pos = 0; SUCCEEDED(entries) && pos < GetMenuItemCount(menu); ++pos) {
+    MENUITEMINFOW info{sizeof(info)};
+    info.fMask = MIIM_ID | MIIM_STATE | MIIM_FTYPE;
+    if (!GetMenuItemInfoW(menu, pos, TRUE, &info) || info.wID < 1 || info.wID > HRESULT_CODE(entries) ||
+        (info.fType & MFT_SEPARATOR) || (info.fState & (MFS_DISABLED | MFS_GRAYED)))
+      continue;
+    UINT offset = info.wID - 1;
+    wchar_t verb[128]{};
+    if (FAILED(context->GetCommandString(offset, GCS_VERBW, nullptr, reinterpret_cast<char *>(verb),
+                                         ARRAYSIZE(verb))) || _wcsicmp(verb, L"taskbarunpin"))
+      continue;
+    CMINVOKECOMMANDINFO cmd{sizeof(cmd)};
+    cmd.hwnd = ui.hwnd;
+    cmd.lpVerb = MAKEINTRESOURCEA(offset);
+    cmd.nShow = SW_SHOWNORMAL;
+    ok = !invoke || SUCCEEDED(context->InvokeCommand(&cmd));
     break;
   }
-  return id;
+  DestroyMenu(menu);
+  return ok;
+}
+bool unpin_app(const Str &pin, const Str &id, bool &stillPinned) {
+  const bool file = fs::path(pin).is_absolute();
+  if (file) {
+    bool ambiguous = false;
+    if (find_pin(id, ambiguous) != fs::path(pin))
+      return false;
+  }
+  if (!unpin_verb(pin, true)) {
+    stillPinned = unpin_verb(pin, false);
+    return false;
+  }
+  for (int i = 0; i < 8; ++i) {
+    if (file ? (GetFileAttributesW(pin.c_str()) == INVALID_FILE_ATTRIBUTES &&
+                GetLastError() == ERROR_FILE_NOT_FOUND) : !unpin_verb(pin, false))
+      return true;
+    Sleep(40);
+  }
+  stillPinned = unpin_verb(pin, false);
+  return false;
+}
+bool pinned_launcher(const Str &id, const Str &path) {
+  if (id.empty())
+    return false;
+  bool ambiguous = false;
+  auto pin = find_pin(id, ambiguous);
+  if (ambiguous)
+    return false;
+  auto targetId = pin_identity(path);
+  if (!targetId.empty() && _wcsicmp(id.c_str(), targetId.c_str()))
+    return false;
+  if (path.rfind(appsPrefix, 0) == 0)
+    return !pin.empty() || unpin_verb(path, false);
+  if (pin.empty())
+    return false;
+  auto actual = launch_command(pin), expected = launch_command(path);
+  return !expected.exe.empty() && !_wcsicmp(actual.exe.c_str(), expected.exe.c_str()) &&
+         actual.args == expected.args && actual.admin == expected.admin &&
+         (expected.cwd.empty() || !_wcsicmp(actual.cwd.c_str(), expected.cwd.c_str()));
+}
+Str taskbar_source(const Str &id, Str &pin) {
+  bool ambiguous = false;
+  auto path = find_pin(id, ambiguous);
+  if (ambiguous)
+    return {};
+  if (path.empty()) {
+    Str app = Str(appsPrefix) + id;
+    if (unpin_verb(app, false))
+      pin = app;
+    if (fs::path(id).is_absolute())
+      return id;
+    ComPtr<IShellItem> entry;
+    if (FAILED(SHCreateItemFromParsingName(app.c_str(), nullptr, IID_PPV_ARGS(&entry)))) {
+      // An unpackaged app can have a Start-menu shortcut before AppsFolder indexes its ID.
+      for (auto folder : {FOLDERID_Programs, FOLDERID_CommonPrograms}) {
+        PWSTR programs = nullptr;
+        if (FAILED(SHGetKnownFolderPath(folder, 0, nullptr, &programs)))
+          continue;
+        fs::path root(programs);
+        CoTaskMemFree(programs);
+        std::error_code ec;
+        fs::recursive_directory_iterator it(root, fs::directory_options::skip_permission_denied, ec), end;
+        for (; !ec && it != end; it.increment(ec)) {
+          auto candidate = it->path();
+          if (!_wcsicmp(candidate.extension().c_str(), L".lnk") && pinned_match(candidate, id))
+            return candidate.wstring();
+        }
+      }
+    }
+    return id;
+  }
+  auto dir = fs::path(get(L"dir")) / L"TaskbarLinks" / identity_hash(id);
+  std::error_code ec;
+  fs::create_directories(dir, ec);
+  auto saved = dir / path.filename();
+  auto staged = saved.wstring() + L".tmp";
+  if (ec || !CopyFileW(path.c_str(), staged.c_str(), FALSE))
+    return {};
+  if (!MoveFileExW(staged.c_str(), saved.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    DeleteFileW(staged.c_str());
+    return {};
+  }
+  pin = path.wstring();
+  return saved.wstring();
+}
+int existing_taskbar_item(const Str &launcher, const Str &id) {
+  const auto isAppId = [&](const Str &path) {
+    return !_wcsicmp(path.c_str(), id.c_str()) ||
+           !_wcsicmp(path.c_str(), (Str(appsPrefix) + id).c_str());
+  };
+  for (int i = 0, count = num(L"count"); i < count; ++i) {
+    if (get(L"kind", i) == L"subgroup" || !get(L"args", i).empty() ||
+        !get(L"cwd", i).empty() || get(L"admin", i) == L"1")
+      continue;
+    const Str target = get(L"target", i);
+    if (!_wcsicmp(target.c_str(), launcher.c_str()) || (isAppId(target) && isAppId(launcher)))
+      return i;
+    // Explorer can expose the same default launcher as an AppsFolder ID or a pinned link.
+    if (isAppId(target) == isAppId(launcher))
+      continue;
+    const Str &link = isAppId(target) ? launcher : target;
+    if (_wcsicmp(pin_identity(link).c_str(), id.c_str()))
+      continue;
+    const auto command = launch_command(link);
+    if (!command.exe.empty() && command.args.empty() && !command.admin &&
+        (command.cwd.empty() || !_wcsicmp(command.cwd.c_str(), fs::path(command.exe).parent_path().c_str())))
+      return i;
+  }
+  return -1;
 }
 bool make_link(int group, bool force) {
   Str file = shortcut(group), app = executable(), id = group_appid(get(L"group-id", group));
@@ -458,4 +642,45 @@ bool activate(int index, int mode, HWND selected) {
     exec.lpFile = nullptr;
   }
   return ShellExecuteExW(&exec) != FALSE;
+}
+Str taskbar_export(int index) {
+  Str kind = get(L"kind", index), path = get(L"target", index);
+  if ((kind != L"win32" && kind != L"uwp") || path.empty())
+    return {};
+  Str args = get(L"args", index), cwd = get(L"cwd", index);
+  bool admin = get(L"admin", index) == L"1";
+  if (args.empty() && cwd.empty() && !admin)
+    return path;
+  ComPtr<IShellLinkW> link;
+  ComPtr<IPersistFile> file;
+  if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&link))) ||
+      FAILED(link.As(&file)))
+    return {};
+  if (!_wcsicmp(PathFindExtensionW(path.c_str()), L".lnk")) {
+    if (FAILED(file->Load(path.c_str(), STGM_READ)))
+      return {};
+  } else if (auto app = app_entry(path)) {
+    if (FAILED(link->SetIDList(app->pidl.get())))
+      return {};
+  } else if (FAILED(link->SetPath(path.c_str())))
+    return {};
+  if ((!args.empty() && FAILED(link->SetArguments(args.c_str()))) ||
+      (!cwd.empty() && FAILED(link->SetWorkingDirectory(cwd.c_str()))))
+    return {};
+  if (admin) {
+    ComPtr<IShellLinkDataList> data;
+    DWORD flags = 0;
+    if (FAILED(link.As(&data)) || FAILED(data->GetFlags(&flags)) ||
+        FAILED(data->SetFlags(flags | SLDF_RUNAS_USER)))
+      return {};
+  }
+  auto dir = fs::path(get(L"dir")) / L"TaskbarLinks" / identity_hash(get(L"item-receipt", index));
+  std::error_code ec;
+  fs::create_directories(dir, ec);
+  auto saved = dir / (fs::path(path).stem().wstring() + L".lnk");
+  auto staged = saved.wstring() + L".tmp";
+  if (ec || FAILED(file->Save(staged.c_str(), FALSE)) ||
+      !MoveFileExW(staged.c_str(), saved.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    return {};
+  return saved.wstring();
 }

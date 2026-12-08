@@ -159,7 +159,7 @@ def scenario(exe, home):
             mouse(0x201, 60, 88, 1)
             mouse(0x200, 330, 88, 1)
             mouse(0x202, 330, 88)
-            wait(lambda: not dev_tabs()[1]["items"], "remove on drag out")
+            assert dev_tabs()[1]["items"][0]["name"] == moved, "desktop drop must cancel"
             assert folder.is_dir()
             invalid = home / "unsupported.txt"
             invalid.write_text("test")
@@ -173,7 +173,7 @@ def scenario(exe, home):
             assert not window(process.pid, "#32770"), "unsupported file interrupted the drag"
             assert before == read() and invalid.exists()
             print(
-                "PASS  OLE folder drop, rejected file, hover transfer across tabs, drag-out removal"
+                "PASS  OLE folder drop, rejected file, hover transfer across tabs, desktop drop cancellation"
             )
         u.SendMessageW(h, WM_KEYDOWN, 27, 0)
         for group in ("dev", "daily"):

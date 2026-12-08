@@ -554,9 +554,7 @@ void render() {
     opacity->SetOpacity(alpha);
   }
   Str parent = get(L"parent");
-  if (ui.taskbarDrop)
-    label(L"松开加入 · " + get(L"group-name", num(L"group")), ui.back, accent, false, true);
-  else if (parent.empty() && ui.tabs.size() == 1)
+  if (parent.empty() && ui.tabs.size() == 1)
     label(get(L"tab-name", ui.tabs.front().index), ui.back, fg, false, true);
   else if (parent.empty()) {
     for (auto tab : ui.tabs) {

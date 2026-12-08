@@ -1,4 +1,4 @@
-"""Verify the 12-item page boundary and Shift-protected drag-out."""
+"""Verify the 12-item page boundary and desktop drop cancellation with either Shift state."""
 
 import ctypes as c
 import json
@@ -76,10 +76,10 @@ def exercise(exe, home):
         drag_out(0)
         assert len(names()) == 13
         drag_out(4)
-        assert names() == [item["name"] for item in items[:12]]
+        assert names() == [item["name"] for item in items]
         assert (home / "folder-12").is_dir()
         print(
-            "PASS  3x4 capacity, page two, labels disabled, Shift guard, source folder preserved"
+            "PASS  3x4 capacity, page two, desktop drop cancelled with and without Shift"
         )
     finally:
         if h:

@@ -96,3 +96,29 @@ fn taskbar_drop_inserts_once_per_tab() {
     cursor.edit(&mut cfg, "add-taskbar", 0, 0, target).unwrap();
     assert_eq!(cursor.items(&cfg)[0].target, target);
 }
+
+#[test]
+fn export_removes_only_the_original_entry_in_the_original_tab() {
+    let mut cfg = config();
+    let mut cursor = Cursor::default();
+    let receipt = cursor.item_receipt(&cfg, 0).unwrap();
+    cfg.groups[0].tabs[1].items = cfg.groups[0].tabs[0].items.clone();
+    cursor.edit(&mut cfg, "tab", 1, 0, "").unwrap();
+    assert!(cursor
+        .edit(&mut cfg, "remove-exported", 0, 0, &receipt)
+        .is_err());
+    cursor.edit(&mut cfg, "tab", 0, 0, "").unwrap();
+    cfg.groups[0].tabs[0].items[0].args = "--other-profile".into();
+    assert!(cursor
+        .edit(&mut cfg, "remove-exported", 0, 0, &receipt)
+        .is_err());
+    assert_eq!(cursor.items(&cfg).len(), 3);
+    let receipt = cursor.item_receipt(&cfg, 0).unwrap();
+    cursor
+        .edit(&mut cfg, "remove-exported", 0, 0, &receipt)
+        .unwrap();
+    assert!(cursor
+        .edit(&mut cfg, "remove-exported", 0, 0, &receipt)
+        .is_err());
+    assert_eq!(cursor.items(&cfg)[0].name, "B");
+}

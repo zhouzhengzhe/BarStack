@@ -273,6 +273,17 @@ pub struct Cursor {
     pub path: Vec<usize>,
 }
 impl Cursor {
+    pub fn item_receipt(&self, config: &Config, index: usize) -> Option<String> {
+        let group = &config.groups[self.group];
+        let tab = &group.tabs[self.tab];
+        serde_json::to_string(&(
+            &group.id,
+            &tab.id,
+            &self.path,
+            self.items(config).get(index)?,
+        ))
+        .ok()
+    }
     pub fn items<'a>(&self, c: &'a Config) -> &'a Vec<Item> {
         let mut v = &c.groups[self.group].tabs[self.tab].items;
         for i in &self.path {
@@ -382,13 +393,19 @@ impl Cursor {
                     && list.iter().any(|i| {
                         i.launch_target()
                             .eq_ignore_ascii_case(&item.launch_target())
+                            && i.args == item.args
+                            && i.working_dir == item.working_dir
+                            && i.run_as_admin == item.run_as_admin
                     })
                 {
                     return Ok(());
                 }
                 list.insert(a.min(list.len()), item);
             }
-            "remove" | "move" | "merge" | "transfer" => {
+            "remove" | "remove-exported" | "move" | "merge" | "transfer" => {
+                if op == "remove-exported" && self.item_receipt(c, a).as_deref() != Some(value) {
+                    return Err("分组项目已变更，请检查已固定的任务栏入口。".into());
+                }
                 let list = self.items_mut(c);
                 if a >= list.len() {
                     return Err("项目已变更".into());

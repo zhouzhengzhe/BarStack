@@ -13,6 +13,26 @@ State ui;
 static std::atomic<int> openDelay{200};
 static bool menuOpen = false, openedByClick = false;
 static bool releaseGraphicsPending = false;
+static bool exporting = false;
+static Str exportError;
+static POINT exportRelease{};
+static bool hasExportRelease = false;
+bool export_release_point(POINT &point) {
+  if (hasExportRelease)
+    point = exportRelease;
+  return hasExportRelease;
+}
+static LRESULT CALLBACK taskbar_release(int code, WPARAM message, LPARAM data) {
+  if (code == HC_ACTION && message == WM_LBUTTONUP && exporting) {
+    exportRelease = reinterpret_cast<const MSLLHOOKSTRUCT *>(data)->pt;
+    hasExportRelease = true;
+  }
+  return CallNextHookEx(nullptr, code, message, data);
+}
+static void end_taskbar_drop() {
+  ui.taskbarDrop = false;
+  ui.over = ui.dragTab = -1;
+}
 static Str pendingDropError;
 static NOTIFYICONDATAW tray{};
 static UINT taskbarCreated;
@@ -144,7 +164,7 @@ void hide() {
     return;
   openedByClick = false;
   suppress_button_hover(ui.anchor);
-  ui.taskbarDrop = false;
+  end_taskbar_drop();
   if (focusHook)
     UnhookWinEvent(focusHook);
   if (objectHook)
@@ -261,7 +281,8 @@ static bool on_back(POINT p) {
 static void changed() {
   pendingGroup = num(L"group");
   SetTimer(ui.hwnd, SAVE_ICON, 500, nullptr);
-  refresh();
+  if (IsWindowVisible(ui.hwnd))
+    refresh();
 }
 bool add_files(const std::vector<Str> &files, POINT p) {
   ScreenToClient(ui.hwnd, &p);
@@ -323,11 +344,26 @@ void drag_position(POINT screen, bool external) {
   }
   ui.merge = !external && !tabTransferred && center && i != ui.press && now - ui.overSince >= 400 &&
              get(L"kind", i) != L"subgroup" && get(L"kind", ui.press) != L"subgroup";
-  if (!external)
+  if (!external && !exporting)
     tip(ui.outside, screen);
-  if (!external)
+  if (!external && !exporting)
     SetCursor(LoadCursorW(nullptr, ui.outside ? IDC_NO : IDC_SIZEALL));
   InvalidateRect(ui.hwnd, nullptr, FALSE);
+}
+static void finish_panel_drag(POINT screen) {
+  drag_position(screen, false);
+  POINT local = screen;
+  ScreenToClient(ui.hwnd, &local);
+  int dest = hit(ui.cells, local);
+  if (tabTransferred) {
+    edit(L"tab", ui.dragOriginTab);
+    if (!ui.outside && destTab != ui.dragOriginTab)
+      edit(L"transfer", ui.press, destTab, dest < 0 ? L"" : std::to_wstring(dest));
+    else if (!ui.outside && dest >= 0)
+      edit(L"move", ui.press, dest);
+  } else if (!ui.outside && dest >= 0 && dest != ui.press)
+    edit(ui.merge ? L"merge" : L"move", ui.press, dest);
+  changed();
 }
 static void select_item(int i, int mode = 0, HWND h = nullptr) {
   if (i < 0)
@@ -573,6 +609,11 @@ static void cli(const Str &cmd) {
     show(group_index(cmd), click_anchor(p, cmd), true);
 }
 static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+  // OLE pumps the window queue while Explorer owns the drag.
+  if (exporting && (m == WM_HIT || m == WM_PREPARE || m == WM_TASKBAR_DROP)) {
+    delete reinterpret_cast<Hit *>(l);
+    return 0;
+  }
   if (taskbarCreated && m == taskbarCreated) {
     refresh_taskbars();
     Shell_NotifyIconW(NIM_ADD, &tray);
@@ -622,6 +663,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     GetCursorPos(&p);
     if (!PtInRect(&hit->rect, p) || menuOpen)
       return 0;
+    if (!hit->appId.empty() && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000))
+      return 0;
     if (hit->appId.empty()) {
       const bool down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
       if (button_hover_suppressed(p) || down != (w != 0) || (!down && openedByClick))
@@ -629,27 +672,92 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     if (!num(L"guard") || !fullscreen(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST))) {
       show(group_index(hit->id), hit->rect, false);
-      ui.taskbarDrop = !hit->appId.empty() && IsWindowVisible(h) &&
-                       get(L"group-id", num(L"group")) == hit->id;
-      if (ui.taskbarDrop)
+      if (!hit->appId.empty() && IsWindowVisible(h) && get(L"group-id", num(L"group")) == hit->id) {
+        if (!get(L"parent").empty()) {
+          edit(L"tab", num(L"tab"));
+          ui.page = 0;
+          refresh();
+        }
+        ui.taskbarDrop = true;
         InvalidateRect(h, nullptr, FALSE);
+      }
     }
     return 0;
   }
   case WM_TASKBAR_DROP: {
     std::unique_ptr<Hit> drop((Hit *)l);
-    if (!ui.taskbarDrop || !IsWindowVisible(h) || menuOpen ||
-        get(L"group-id", num(L"group")) != drop->id)
+    const bool direct = w != 0;
+    const int group = group_index(drop->id);
+    if (menuOpen || group < 0)
       return 0;
     POINT local = drop->point;
     ScreenToClient(h, &local);
-    int slot = hit(ui.cells, local);
-    if (edit(L"add-taskbar", slot < 0 ? num(L"count") : slot, 0, taskbar_source(drop->appId)))
+    Box grid{13, gridTop, ui.width - 26, ui.height - gridTop - 11};
+    if (direct) {
+      if (num(L"guard") && fullscreen(MonitorFromPoint(drop->point, MONITOR_DEFAULTTONEAREST)))
+        return 0;
+      if (!IsWindowVisible(h) || num(L"group") != group) {
+        hide();
+        if (pendingGroup >= 0 && pendingGroup != group)
+          flush_icons();
+        edit(L"group", group);
+      } else if (!get(L"parent").empty()) {
+        edit(L"tab", num(L"tab"));
+        ui.page = 0;
+      }
+      suppress_button_hover(drop->rect);
+    } else if (!IsWindowVisible(h) || num(L"group") != group || !get(L"parent").empty() ||
+               !grid.hit(local.x / ui.scale, local.y / ui.scale)) {
+      return 0;
+    }
+    end_taskbar_drop();
+    const Str tabId = get(L"tab-id", num(L"tab"));
+    Str pin;
+    Str launcher = taskbar_source(drop->appId, pin);
+    if (get(L"group-id", num(L"group")) != drop->id || get(L"tab-id", num(L"tab")) != tabId ||
+        !get(L"parent").empty())
+      return 0;
+    const int count = num(L"count");
+    int slot = direct ? count : hit(ui.cells, local);
+    if (slot < 0)
+      slot = count;
+    if (launcher.empty()) {
+      error(L"未能保存这个应用的启动入口。");
+    } else {
+      const int existing = existing_taskbar_item(launcher, drop->appId);
+      if (existing >= 0)
+        slot = existing;
+      else if (!edit(L"add-taskbar", slot, 0, launcher))
+        return 0;
+      const bool inserted = num(L"count") == count + 1;
+      const Str receipt = get(L"item-receipt", slot);
+      // Present the saved entry before Explorer starts its unpin operation.
+      if (IsWindowVisible(h)) {
+        layout();
+        InvalidateRect(h, nullptr, FALSE);
+        UpdateWindow(h);
+      }
+      bool stillPinned = false;
+      if (!pin.empty() && !unpin_app(pin, drop->appId, stillPinned)) {
+        if (stillPinned && inserted && edit(L"remove-exported", slot, 0, receipt))
+          error(L"Windows 保留了原来的固定入口。本次移入已取消。");
+        else
+          error(L"Windows 未确认取消固定。请检查任务栏和分组中的入口。");
+      } else if (direct && get(L"group-id", num(L"group")) == drop->id &&
+                 get(L"tab-id", num(L"tab")) == tabId) {
+        const int tab = num(L"tab");
+        show(group, drop->rect, false);
+        if (num(L"tab") != tab)
+          edit(L"tab", tab);
+        ui.page = slot / (3 * num(L"rows"));
+        set_hovered_item(slot);
+      }
       changed();
+    }
     return 0;
   }
   case WM_TASKBAR_CANCEL:
-    ui.taskbarDrop = false;
+    end_taskbar_drop();
     InvalidateRect(h, nullptr, FALSE);
     return 0;
   case WM_SIZE:
@@ -706,8 +814,13 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
           ui.hoverChanged = 0;
         InvalidateRect(h, nullptr, FALSE);
       }
-      if (ui.dragging)
+      if (ui.taskbarDrop && (GetAsyncKeyState(VK_LBUTTON) & 0x8000))
+        drag_position(p, true);
+      else if (ui.dragging) {
+        if (exporting)
+          ui.last = p;
         drag_position(ui.last, false);
+      }
       else if (hot(p)) {
         if (ui.closingAt) {
           ui.closingAt = 0;
@@ -732,7 +845,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     return 0;
   case WM_ACTIVATE:
-    if (LOWORD(w) == WA_INACTIVE && !menuOpen && !ui.dragging && IsWindowVisible(h)) {
+    if (LOWORD(w) == WA_INACTIVE && !menuOpen && !ui.dragging && !ui.taskbarDrop && IsWindowVisible(h)) {
       POINT mouse{};
       GetCursorPos(&mouse);
       // Explorer can take focus on mouse-down before the group shortcut delivers its click.
@@ -769,6 +882,8 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return 0;
   }
   case WM_MOUSEMOVE: {
+    if (exporting)
+      return 0;
     if (ui.dragging && !(w & MK_LBUTTON))
       return 0;
     int i = hit(ui.cells, p);
@@ -786,6 +901,43 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
           ui.dragChildren.push_back(get(L"target", ui.press, k));
       destTab = -1;
       tabTransferred = false;
+      if (GetAsyncKeyState(VK_LBUTTON) & 0x8000) {
+        const int source = ui.press;
+        const Str receipt = get(L"item-receipt", source);
+        const Str path = taskbar_export(source);
+        if (!path.empty()) {
+          POINT release{};
+          Str warning;
+          GetCursorPos(&ui.last);
+          exporting = true;
+          hasExportRelease = false;
+          HHOOK exportHook = SetWindowsHookExW(WH_MOUSE_LL, taskbar_release, GetModuleHandleW(nullptr), 0);
+          DragEnd end = drag_to_taskbar(path, release, warning);
+          if (exportHook)
+            UnhookWindowsHookEx(exportHook);
+          exporting = false;
+          if (end != DragEnd::Unavailable) {
+            if (end == DragEnd::Panel && ui.dragging)
+              finish_panel_drag(release);
+            else {
+              if (tabTransferred)
+                edit(L"tab", ui.dragOriginTab);
+              if (end == DragEnd::Pinned && edit(L"remove-exported", source, 0, receipt))
+                changed();
+              hide();
+            }
+            ui.dragging = false;
+            ui.press = ui.over = ui.dragTab = -1;
+            tip(false);
+            if (GetCapture() == h)
+              ReleaseCapture();
+            if (!warning.empty())
+              error(warning);
+            return 0;
+          }
+          exportError = warning;
+        }
+      }
     }
     if (ui.dragging) {
       ClientToScreen(h, &p);
@@ -804,12 +956,15 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     set_hovered_item(-1);
     return 0;
   case WM_LBUTTONDOWN:
+    exportError.clear();
     ui.down = p;
     ui.press = hit(ui.cells, p);
     if (ui.press >= 0)
       SetCapture(h);
     return 0;
   case WM_LBUTTONUP: {
+    if (exporting)
+      return 0;
     if (!ui.dragging && ui.press < 0 && ui.more.hit(p.x / ui.scale, p.y / ui.scale)) {
       ClientToScreen(h, &p);
       menu(p, false);
@@ -819,22 +974,15 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (ui.dragging) {
       POINT release = p;
       ClientToScreen(h, &release);
-      drag_position(release, false);
-      if (tabTransferred) {
-        int dest = i;
-        edit(L"tab", ui.dragOriginTab);
-        if (!ui.outside && destTab != ui.dragOriginTab)
-          edit(L"transfer", ui.press, destTab, dest < 0 ? L"" : std::to_wstring(dest));
-        else if (!ui.outside && dest >= 0)
-          edit(L"move", ui.press, dest);
-      } else if (ui.outside) {
-        if (!num(L"shift") || (w & MK_SHIFT))
-          edit(L"remove", ui.press);
-      } else if (i >= 0 && i != ui.press)
-        edit(ui.merge ? L"merge" : L"move", ui.press, i);
+      finish_panel_drag(release);
       ui.dragging = false;
       tip(false);
-      changed();
+      if (ui.outside && taskbar_at(release) && !ui.dragTarget.empty() &&
+          (!num(L"shift") || (w & MK_SHIFT))) {
+        if (GetCapture() == h)
+          ReleaseCapture();
+        error(exportError.empty() ? L"这次拖动未能交给 Windows 任务栏，应用仍在分组中。" : exportError);
+      }
     } else if (i >= 0 && ui.press == i)
       select_item(i, (w & MK_CONTROL) ? 1 : 0);
     else if (on_back(p) || (!get(L"parent").empty() && i < 0)) {
@@ -853,7 +1001,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
   }
   case WM_CANCELMODE:
   case WM_CAPTURECHANGED:
-    if (ui.dragging) {
+    if (ui.dragging && !exporting) {
       tip(false);
       ui.dragging = false;
       ui.press = ui.over = -1;
@@ -895,6 +1043,7 @@ static LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     return 0;
   case WM_DESTROY:
+    end_taskbar_drop();
     if (pendingGroup >= 0)
       flush_icons();
     Shell_NotifyIconW(NIM_DELETE, &tray);
@@ -955,13 +1104,15 @@ int run_desktop(const Str &cmd, const Str &pipe) {
   tipInfo.uFlags = TTF_TRACK | TTF_ABSOLUTE;
   tipInfo.hwnd = ui.hwnd;
   tipInfo.uId = 1;
-  tipInfo.lpszText = const_cast<wchar_t *>(num(L"shift") ? L"按住 Shift 移出分组" : L"移出分组");
+  tipInfo.lpszText = const_cast<wchar_t *>(L"拖到任务栏图标之间，或松开取消");
   SendMessageW(dragTip, TTM_ADDTOOLW, 0, (LPARAM)&tipInfo);
   if (FAILED(register_drop(ui.hwnd))) {
     error(L"无法注册文件拖放。");
     return 1;
   }
   listen_pipe(pipe, ui.hwnd);
+  if (!start_taskbar_input())
+    error(L"未能监听任务栏拖动，请重新启动 BarStack。");
   watch(ui.hwnd);
   if (!cmd.empty())
     PostMessageW(ui.hwnd, WM_COMMANDLINE, 0, (LPARAM) new Str(cmd));
@@ -984,6 +1135,7 @@ int run_desktop(const Str &cmd, const Str &pipe) {
       }
     }
   }
+  stop_taskbar_input();
   reset_renderer();
   if (tray.hIcon)
     DestroyIcon(tray.hIcon);

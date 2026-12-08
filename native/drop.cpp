@@ -50,7 +50,9 @@ public:
   }
   HRESULT STDMETHODCALLTYPE DragLeave() override {
     accepted = false;
-    ui.over = -1;
+    // An internal OLE drag finishes its pending merge after DragLeave returns.
+    if (!ui.dragging)
+      ui.over = -1;
     InvalidateRect(ui.hwnd, nullptr, FALSE);
     return S_OK;
   }
